@@ -34,6 +34,20 @@ from .widgets import LEGEND, node_label
 # username git expects for token auth, per provider
 _TOKEN_USER = {"gitlab": "oauth2", "github": "x-access-token"}
 
+_SSH_AUTH_MARKERS = ("publickey", "permission denied", "could not read from remote")
+
+
+def _git_err(msg: str, use_ssh: bool) -> str:
+    """Format a git error; append SSH guidance when it looks like an auth failure."""
+    hint = ""
+    if use_ssh and any(m in msg.lower() for m in _SSH_AUTH_MARKERS):
+        hint = (
+            "\n    → SSH auth failed. Options:\n"
+            "      1. Set the SSH key path in workspace settings (w → e → SSH key path)\n"
+            "      2. Switch workspace protocol to HTTPS — the API token will be used for git ops"
+        )
+    return f"    ERROR: {msg}{hint}"
+
 
 
 
@@ -611,9 +625,14 @@ class GroveApp(App):
                     git_ops.url_is_ssh(origin) != use_ssh
                 )
                 done += 1
-                self.call_from_thread(
-                    self.log_msg, f"  [{done}/{len(repos)}] {repo.path}"
-                )
+                if st.error:
+                    self.call_from_thread(
+                        self.log_msg, _git_err(st.error, use_ssh)
+                    )
+                else:
+                    self.call_from_thread(
+                        self.log_msg, f"  [{done}/{len(repos)}] {repo.path}"
+                    )
 
             with ThreadPoolExecutor(max_workers=8) as ex:
                 list(ex.map(_one, repos))
@@ -827,6 +846,14 @@ class GroveApp(App):
         step = 0
         use_ssh = self.config is not None and self.config.use_ssh
         ssh_key = self.config.ssh_key if use_ssh and self.config else None
+        if use_ssh and not ssh_key:
+            self.call_from_thread(
+                self.log_msg,
+                "  [yellow]hint: SSH protocol without a key path — "
+                "git will use the SSH agent. "
+                "If it fails, set the key path in workspace settings (w → e → SSH key) "
+                "or switch to HTTPS protocol to use the API token for git ops.[/]",
+            )
         for repo in to_update:
             step += 1
             self.call_from_thread(
@@ -839,7 +866,7 @@ class GroveApp(App):
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
                 repo.state = NodeState.ERROR
-                self.call_from_thread(self.log_msg, f"    ERROR: {e}")
+                self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
         for repo in to_clone:
             step += 1
             self.call_from_thread(
@@ -852,7 +879,7 @@ class GroveApp(App):
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
                 repo.state = NodeState.ERROR
-                self.call_from_thread(self.log_msg, f"    ERROR: {e}")
+                self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
         self.call_from_thread(self._rebuild_tree)
         self.call_from_thread(self.log_msg, "Done.")
 
