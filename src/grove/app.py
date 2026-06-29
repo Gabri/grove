@@ -10,6 +10,7 @@ from pathlib import Path
 
 from textual import work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Vertical
 from textual.widgets import Header, Log, Static, Tree
 from textual.widgets.tree import TreeNode
@@ -93,12 +94,19 @@ class GroveApp(App):
         ("o", "open_web", "Open in browser"),
         ("P", "change_password", "Change password"),
         ("q", "quit", "Quit"),
+        Binding("escape", "cancel_sync", "Cancel sync", show=False),
     ]
 
     @classmethod
     def _keys_hint(cls) -> str:
         parts = []
-        for key, _, label in cls.BINDINGS:
+        for entry in cls.BINDINGS:
+            if isinstance(entry, Binding):
+                if not entry.show:
+                    continue
+                key, label = entry.key, entry.description
+            else:
+                key, _, label = entry
             display = "/" if key == "slash" else key
             parts.append(f"[bold]{display}[/] {label}")
         return "  ".join(parts)
@@ -110,6 +118,7 @@ class GroveApp(App):
         self.config: Config | None = None
         self.forest: UnifiedNode | None = None
         self._filter: str = ""
+        self._syncing: bool = False  # True while _discover_worker or _fetch_worker runs
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -489,8 +498,29 @@ class GroveApp(App):
             self.log_msg("No active workspace. Press 'w'.")
             return
         self.query_one("#tree", Tree).loading = True
-        self.log_msg("Discovering remote tree…")
+        self._syncing = True
+        self.log_msg("Discovering remote tree…  [dim](esc to cancel)[/]")
         self._discover_worker()
+
+    def action_cancel_sync(self) -> None:
+        if not self._syncing:
+            return
+
+        def on_confirm(ok: bool) -> None:
+            if ok and self._syncing:
+                self._syncing = False
+                self._set_loading(False)
+                self.log_msg("Sync cancelled.")
+                self.action_workspaces()
+
+        self.push_screen(
+            ConfirmScreen(
+                "Cancel sync?",
+                "Remote sync still in progress.\nAbort and open workspace manager?",
+                "Abort",
+            ),
+            on_confirm,
+        )
 
     @work(thread=True, exclusive=True)
     def _discover_worker(self) -> None:
@@ -502,6 +532,9 @@ class GroveApp(App):
                 self.call_from_thread(self.log_msg, f"ERROR discover: {e}")
                 return
 
+            if not self._syncing:  # cancelled while fetching remote tree
+                return
+
             ws = self.vault.data.active()
             known = set(ws.known_repos) if ws else set()
             forest = build_unified(
@@ -511,6 +544,10 @@ class GroveApp(App):
                 inspect=True,
                 do_fetch=False,
             )
+
+            if not self._syncing:  # cancelled while building unified tree
+                return
+
             # persist current repo keys into the workspace for NEW-detection
             if ws is not None:
                 ws.known_repos = sorted(current_repo_keys(remote_roots))
@@ -530,13 +567,15 @@ class GroveApp(App):
                 + ". Press 'f' for sync status.",
             )
         finally:
+            self._syncing = False
             self.call_from_thread(self._set_loading, False)
 
     def action_fetch_status(self) -> None:
         if self.forest is None:
             return
         self.query_one("#tree", Tree).loading = True
-        self.log_msg("Fetching status (git fetch on cloned repos)…")
+        self._syncing = True
+        self.log_msg("Fetching status (git fetch on cloned repos)…  [dim](esc to cancel)[/]")
         self._fetch_worker()
 
     @work(thread=True, exclusive=True)
@@ -556,6 +595,8 @@ class GroveApp(App):
 
             def _one(repo: UnifiedNode) -> None:
                 nonlocal done
+                if not self._syncing:
+                    return
                 st = git_ops.sync_status(
                     repo.local_path,
                     do_fetch=True,
@@ -576,9 +617,11 @@ class GroveApp(App):
 
             with ThreadPoolExecutor(max_workers=8) as ex:
                 list(ex.map(_one, repos))
-            self.call_from_thread(self._rebuild_tree)
-            self.call_from_thread(self.log_msg, "Status fetch done.")
+            if self._syncing:
+                self.call_from_thread(self._rebuild_tree)
+                self.call_from_thread(self.log_msg, "Status fetch done.")
         finally:
+            self._syncing = False
             self.call_from_thread(self._set_loading, False)
 
     @staticmethod
