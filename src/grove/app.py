@@ -506,6 +506,24 @@ class GroveApp(App):
         cur = tree.cursor_node
         return cur.data if cur else None
 
+    @staticmethod
+    def _selection_summary(node: UnifiedNode) -> str:
+        """Breakdown of repo states in a selection, e.g. '5 synced, 2 error'."""
+        counts: dict[NodeState, int] = {}
+        for r in node.iter_repos():
+            counts[r.state] = counts.get(r.state, 0) + 1
+        names = {
+            NodeState.SYNCED: "synced",
+            NodeState.OUT_OF_SYNC: "out-of-sync",
+            NodeState.MISSING_LOCAL: "to clone",
+            NodeState.LOCAL_ONLY: "local-only",
+            NodeState.ERROR: "error",
+            NodeState.UNKNOWN: "unknown",
+        }
+        if not counts:
+            return "no repos"
+        return ", ".join(f"{n} {names[s]}" for s, n in counts.items())
+
     # ---- actions -------------------------------------------------------
     def action_refresh(self) -> None:
         if self.config is None:
@@ -659,7 +677,10 @@ class GroveApp(App):
             if r.state is NodeState.MISSING_LOCAL and r.clone_url
         ]
         if not targets:
-            self.log_msg("Nothing to clone in selection.")
+            self.log_msg(
+                f"Nothing to clone in selection ({self._selection_summary(node)}). "
+                "Clone applies only to ↓ repos not yet on disk."
+            )
             return
 
         def go(choice: str | None) -> None:
@@ -697,7 +718,9 @@ class GroveApp(App):
             and r.status.behind > 0
         ]
         if not targets and not dirty:
-            self.log_msg("Nothing to update in selection.")
+            self.log_msg(
+                f"Nothing to update in selection ({self._selection_summary(node)})."
+            )
             return
         if not dirty:
             self._bulk_worker(targets, [])
