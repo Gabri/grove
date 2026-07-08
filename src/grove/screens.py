@@ -623,7 +623,9 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
             self.query_one("#ws-detail", Static).update(
                 "[yellow]No workspaces yet. Press 'n' to create one.[/]"
             )
-        lv.focus()
+        # defer focus so it wins over the pop-screen focus restore when this
+        # runs from a sub-modal's dismiss callback (edit/copy/new)
+        self.call_after_refresh(lv.focus)
 
     def _selected_name(self) -> str | None:
         lv = self.query_one("#ws-list", ListView)
@@ -705,6 +707,8 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
                 parts.append(f"protocol → {ws.protocol}")
             if keys_changed:
                 parts.append("keys updated")
+            if ssh_changed:
+                parts.append("ssh settings updated")
             self.notify(", ".join(parts) if parts else f"'{name}' unchanged")
 
         self.app.push_screen(
