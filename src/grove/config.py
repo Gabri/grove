@@ -37,6 +37,7 @@ class Config:
     protocol: str  # "https" | "ssh"
     roots: list[RootSpec]
     ssh_key: str | None = None  # path to SSH private key; None = use agent
+    ssh_pass: str | None = None  # key passphrase, supplied via SSH_ASKPASS
 
     @property
     def use_ssh(self) -> bool:
@@ -63,4 +64,10 @@ def config_from_workspace(vault: VaultData, workspace: Workspace) -> Config:
             f"workspace '{workspace.name}' has no keys/roots to discover"
         )
     base = Path(workspace.clone_base or vault.default_clone_base).expanduser()
-    return Config(clone_base=base, protocol=workspace.protocol, roots=roots, ssh_key=workspace.ssh_key)
+    return Config(
+        clone_base=base,
+        protocol=workspace.protocol,
+        roots=roots,
+        ssh_key=workspace.ssh_key,
+        ssh_pass=workspace.ssh_pass,
+    )

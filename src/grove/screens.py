@@ -300,6 +300,12 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
                 placeholder="SSH private key path (e.g. ~/.ssh/id_ed25519) — empty = use agent",
                 id="ssh-key",
             )
+            yield Input(
+                value=ex.ssh_pass or "" if ex else "",
+                placeholder="SSH key passphrase (stored encrypted) — empty if none",
+                password=True,
+                id="ssh-pass",
+            )
             yield Label(
                 "keys:  [dim]ctrl+a=add  enter=edit  del=remove[/]",
                 markup=True,
@@ -382,6 +388,7 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
         base = self.query_one("#base", Input).value.strip() or None
         protocol = str(self.query_one("#protocol", Select).value)
         ssh_key = self.query_one("#ssh-key", Input).value.strip() or None
+        ssh_pass = self.query_one("#ssh-pass", Input).value or None
         known = self._existing.known_repos if self._existing else []
         self.dismiss(
             Workspace(
@@ -389,6 +396,7 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
                 clone_base=base,
                 protocol=protocol,
                 ssh_key=ssh_key,
+                ssh_pass=ssh_pass,
                 providers=self._providers,
                 known_repos=known,
             )
@@ -671,15 +679,19 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
             base_changed = result.clone_base != ws.clone_base
             proto_changed = result.protocol != ws.protocol
             keys_changed = result.providers != ws.providers
+            ssh_changed = (
+                result.ssh_key != ws.ssh_key or result.ssh_pass != ws.ssh_pass
+            )
             ws.name = new_name
             ws.clone_base = result.clone_base
             ws.protocol = result.protocol
             ws.ssh_key = result.ssh_key
+            ws.ssh_pass = result.ssh_pass
             ws.providers = result.providers
             if self.vault.data.active_workspace == name:
                 self.vault.data.active_workspace = new_name
                 self._result = new_name
-            elif base_changed or proto_changed or keys_changed:
+            elif base_changed or proto_changed or keys_changed or ssh_changed:
                 self._mark_config_changed(new_name)
             self.vault.save()
             self._refresh_list(highlight=new_name)
@@ -734,6 +746,7 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
             ws_copy.clone_base = result.clone_base
             ws_copy.protocol = result.protocol
             ws_copy.ssh_key = result.ssh_key
+            ws_copy.ssh_pass = result.ssh_pass
             ws_copy.providers = result.providers
             self.vault.data.workspaces.append(ws_copy)
             self.vault.save()

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -65,14 +66,78 @@ def _auth_env(auth: GitAuth | None) -> dict | None:
     return env
 
 
-def _ssh_env(key_path: str) -> dict:
-    """Env that forces git to use a specific SSH identity file (bypasses agent)."""
-    expanded = os.path.expanduser(key_path)
+_SSH_ASKPASS_SRC = """#!/bin/sh
+# grove ssh askpass helper: the key passphrase comes from the environment only.
+printf '%s\\n' "${GROVE_SSH_PASS}"
+"""
+
+_ssh_askpass_path: Path | None = None
+
+
+def _ssh_askpass_script() -> Path:
+    """Write the ssh askpass helper once per process (0700, owner-only)."""
+    global _ssh_askpass_path
+    if _ssh_askpass_path is not None and _ssh_askpass_path.exists():
+        return _ssh_askpass_path
+    fd, name = tempfile.mkstemp(prefix="grove-ssh-askpass-", suffix=".sh")
+    with os.fdopen(fd, "w") as fh:
+        fh.write(_SSH_ASKPASS_SRC)
+    os.chmod(name, stat.S_IRWXU)
+    _ssh_askpass_path = Path(name)
+    return _ssh_askpass_path
+
+
+def _ssh_env(key_path: str, passphrase: str | None = None) -> dict:
+    """Env that forces git to use a specific SSH identity file (bypasses agent).
+
+    IdentitiesOnly stops a running agent from offering other keys first (which
+    would authenticate as the wrong account on multi-key GitLab/GitHub setups).
+    With a passphrase, an SSH_ASKPASS helper supplies it non-interactively;
+    without one, BatchMode disables prompts so failures surface immediately.
+    """
+    expanded = shlex.quote(os.path.expanduser(key_path))
     env = dict(os.environ)
-    env["GIT_SSH_COMMAND"] = (
-        f"ssh -i {expanded} -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
-    )
+    cmd = f"ssh -i {expanded} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+    if passphrase:
+        env.update(
+            {
+                "SSH_ASKPASS": str(_ssh_askpass_script()),
+                "SSH_ASKPASS_REQUIRE": "force",
+                "GROVE_SSH_PASS": passphrase,
+            }
+        )
+    else:
+        cmd += " -o BatchMode=yes"
+    env["GIT_SSH_COMMAND"] = cmd
     return env
+
+
+def ssh_preflight(key_path: str | None, passphrase: str | None = None) -> list[str]:
+    """Sanity-check SSH settings before network git ops; returns warnings."""
+    if not key_path:
+        return [
+            "hint: SSH protocol without a key path — git will use the SSH agent. "
+            "If it fails, set the key path in workspace settings (w → e)."
+        ]
+    p = Path(os.path.expanduser(key_path))
+    if not p.exists():
+        return [f"SSH key not found: {p} — fix the path in workspace settings (w → e)."]
+    if not passphrase:
+        try:
+            proc = subprocess.run(
+                ["ssh-keygen", "-y", "-P", "", "-f", str(p)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode != 0:
+                return [
+                    f"SSH key {p.name} is passphrase-protected — set its passphrase "
+                    "in workspace settings (w → e) or load it into ssh-agent first."
+                ]
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # ssh-keygen unavailable: skip the check
+    return []
 
 
 _SECRET_RE = re.compile(r"(://[^/:@\s]+):([^@\s]+)@")
@@ -176,19 +241,21 @@ def clone(
     auth: GitAuth | None = None,
     depth: int | None = None,
     ssh_key: str | None = None,
+    ssh_pass: str | None = None,
 ) -> None:
     """Clone url into dest, creating intermediate dirs to mirror the hierarchy.
 
     The URL must be credential-free; auth (if any) goes through GIT_ASKPASS so
     nothing secret lands in .git/config or the process list.
-    ssh_key (if set) forces a specific identity file, bypassing the SSH agent.
+    ssh_key (if set) forces a specific identity file, bypassing the SSH agent;
+    ssh_pass supplies its passphrase via SSH_ASKPASS.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     args = ["clone"]
     if depth:
         args += ["--depth", str(depth)]
     args += [url, str(dest)]
-    env = _ssh_env(ssh_key) if ssh_key else _auth_env(auth)
+    env = _ssh_env(ssh_key, ssh_pass) if ssh_key else _auth_env(auth)
     _run(args, timeout=timeout, env=env)
 
 
@@ -198,10 +265,11 @@ def fetch(
     url: str | None = None,
     auth: GitAuth | None = None,
     ssh_key: str | None = None,
+    ssh_pass: str | None = None,
 ) -> None:
     """Fetch. With `url`, fetches from it directly (bypassing a broken/SSH
     origin) and updates origin-tracking refs so ahead/behind stays accurate."""
-    env = _ssh_env(ssh_key) if ssh_key else _auth_env(auth)
+    env = _ssh_env(ssh_key, ssh_pass) if ssh_key else _auth_env(auth)
     if url:
         _run(
             ["fetch", url, "+refs/heads/*:refs/remotes/origin/*"],
@@ -241,6 +309,7 @@ def update(
     fetch_url: str | None = None,
     auth: GitAuth | None = None,
     ssh_key: str | None = None,
+    ssh_pass: str | None = None,
 ) -> str:
     """Fast-forward only update.
 
@@ -250,13 +319,14 @@ def update(
     repos with no tracking branch configured.
     """
     if fetch_url:
-        fetch(repo_dir, timeout=timeout, url=fetch_url, auth=auth, ssh_key=ssh_key)
+        fetch(repo_dir, timeout=timeout, url=fetch_url, auth=auth,
+              ssh_key=ssh_key, ssh_pass=ssh_pass)
         upstream = _ensure_upstream(repo_dir)
         if upstream:
             return _run(["merge", "--ff-only", upstream], cwd=repo_dir, timeout=timeout)
         return _run(["merge", "--ff-only", "FETCH_HEAD"], cwd=repo_dir, timeout=timeout)
 
-    env = _ssh_env(ssh_key) if ssh_key else None
+    env = _ssh_env(ssh_key, ssh_pass) if ssh_key else None
     try:
         return _run(["pull", "--ff-only"], cwd=repo_dir, timeout=timeout, env=env)
     except GitError as exc:
@@ -297,13 +367,15 @@ def sync_status(
     fetch_url: str | None = None,
     auth: GitAuth | None = None,
     ssh_key: str | None = None,
+    ssh_pass: str | None = None,
 ) -> SyncStatus:
     """Inspect a local repo: branch, ahead/behind vs upstream, dirty tree."""
     status = SyncStatus()
     try:
         if do_fetch:
             try:
-                fetch(repo_dir, url=fetch_url, auth=auth, ssh_key=ssh_key)
+                fetch(repo_dir, url=fetch_url, auth=auth, ssh_key=ssh_key,
+                      ssh_pass=ssh_pass)
                 status.fetched = True
             except GitError:
                 pass  # offline / no remote: still report local state

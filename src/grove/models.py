@@ -144,6 +144,7 @@ class Workspace:
     known_repos: list[str] = field(default_factory=list)  # for NEW detection
     protocol: str = "https"  # "https" | "ssh" — per-workspace override
     ssh_key: str | None = None  # path to SSH private key; None = use agent
+    ssh_pass: str | None = None  # key passphrase (encrypted at rest in the vault)
 
     def to_dict(self) -> dict:
         return {
@@ -151,6 +152,7 @@ class Workspace:
             "clone_base": self.clone_base,
             "protocol": self.protocol,
             "ssh_key": self.ssh_key,
+            "ssh_pass": self.ssh_pass,
             "providers": [p.to_dict() for p in self.providers],
             "known_repos": self.known_repos,
         }
@@ -162,6 +164,7 @@ class Workspace:
             clone_base=d.get("clone_base"),
             protocol=d.get("protocol", "https"),
             ssh_key=d.get("ssh_key"),
+            ssh_pass=d.get("ssh_pass"),
             providers=[ProviderCred.from_dict(p) for p in d.get("providers", [])],
             known_repos=d.get("known_repos", []),
         )

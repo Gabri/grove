@@ -130,6 +130,9 @@ A single form for all workspace settings:
 - **clone protocol** — `HTTPS (token auth)` or `SSH (key auth)`
 - **SSH private key path** — path to the identity file used for git operations
   (e.g. `~/.ssh/id_ed25519`); leave empty to use the system SSH agent
+- **SSH key passphrase** — if the key is passphrase-protected, store the
+  passphrase here (encrypted in the vault, like tokens); grove supplies it to
+  ssh non-interactively, so no `ssh-agent` / `ssh-add` is needed
 - **keys** — provider API credentials (one per provider):
   - `ctrl+a` — add a new key
   - `enter` — edit selected key
@@ -170,10 +173,18 @@ it (one key per provider per workspace) — that's how you fix a wrong base_url.
 Set the workspace protocol to **SSH** in the workspace form. grove will then:
 
 - Use SSH clone URLs (`git@...`) for all git operations.
-- If **SSH private key path** is set, inject it via `GIT_SSH_COMMAND` so git
-  uses that specific identity file regardless of the SSH agent state.
+- If **SSH private key path** is set, inject it via `GIT_SSH_COMMAND` with
+  `IdentitiesOnly=yes`, so git uses exactly that identity — a running agent
+  can't hijack the auth with a different key (which on multi-account GitLab
+  would authenticate you as the wrong user).
+- If the key is **passphrase-protected**, set the passphrase in the workspace
+  form too: it's stored encrypted in the vault and handed to ssh through an
+  `SSH_ASKPASS` helper — no `eval $(ssh-agent)` / `ssh-add` dance required.
 - If the key path is left empty, git falls back to whatever keys the running SSH
   agent has loaded (`ssh-add`).
+
+Before SSH operations grove runs a preflight check and warns in the log if the
+key file is missing or is passphrase-protected with no stored passphrase.
 
 Different workspaces can point to different key files, so switching workspace
 also switches the identity used for git.

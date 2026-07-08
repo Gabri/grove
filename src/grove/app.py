@@ -43,7 +43,7 @@ def _git_err(msg: str, use_ssh: bool) -> str:
     if use_ssh and any(m in msg.lower() for m in _SSH_AUTH_MARKERS):
         hint = (
             "\n    → SSH auth failed. Options:\n"
-            "      1. Set the SSH key path in workspace settings (w → e → SSH key path)\n"
+            "      1. Set the SSH key path (and its passphrase, if any) in workspace settings (w → e)\n"
             "      2. Switch workspace protocol to HTTPS — the API token will be used for git ops"
         )
     return f"    ERROR: {msg}{hint}"
@@ -617,7 +617,11 @@ class GroveApp(App):
         assert self.forest is not None
         use_ssh = self.config is not None and self.config.use_ssh
         ssh_key = self.config.ssh_key if use_ssh and self.config else None
+        ssh_pass = self.config.ssh_pass if use_ssh and self.config else None
         try:
+            if use_ssh:
+                for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
+                    self.call_from_thread(self.log_msg, f"  [yellow]{warning}[/]")
             repos = [
                 r
                 for r in self.forest.iter_repos()
@@ -635,6 +639,7 @@ class GroveApp(App):
                     fetch_url=repo.clone_url,
                     auth=None if use_ssh else self._auth_for(repo.provider),
                     ssh_key=ssh_key,
+                    ssh_pass=ssh_pass,
                 )
                 repo.status = st
                 repo.state = self._state_from_status(st)
@@ -872,14 +877,10 @@ class GroveApp(App):
         step = 0
         use_ssh = self.config is not None and self.config.use_ssh
         ssh_key = self.config.ssh_key if use_ssh and self.config else None
-        if use_ssh and not ssh_key:
-            self.call_from_thread(
-                self.log_msg,
-                "  [yellow]hint: SSH protocol without a key path — "
-                "git will use the SSH agent. "
-                "If it fails, set the key path in workspace settings (w → e → SSH key) "
-                "or switch to HTTPS protocol to use the API token for git ops.[/]",
-            )
+        ssh_pass = self.config.ssh_pass if use_ssh and self.config else None
+        if use_ssh:
+            for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
+                self.call_from_thread(self.log_msg, f"  [yellow]{warning}[/]")
         for repo in to_update:
             step += 1
             self.call_from_thread(
@@ -887,7 +888,8 @@ class GroveApp(App):
             )
             auth = None if use_ssh else self._auth_for(repo.provider)
             try:
-                git_ops.update(repo.local_path, fetch_url=repo.clone_url, auth=auth, ssh_key=ssh_key)
+                git_ops.update(repo.local_path, fetch_url=repo.clone_url, auth=auth,
+                               ssh_key=ssh_key, ssh_pass=ssh_pass)
                 repo.status = git_ops.sync_status(repo.local_path)
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
@@ -900,7 +902,8 @@ class GroveApp(App):
             )
             auth = None if use_ssh else self._auth_for(repo.provider)
             try:
-                git_ops.clone(repo.clone_url, repo.local_path, auth=auth, depth=depth, ssh_key=ssh_key)
+                git_ops.clone(repo.clone_url, repo.local_path, auth=auth, depth=depth,
+                              ssh_key=ssh_key, ssh_pass=ssh_pass)
                 repo.status = git_ops.sync_status(repo.local_path)
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
