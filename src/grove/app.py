@@ -681,6 +681,9 @@ class GroveApp(App):
                 f"Nothing to clone in selection ({self._selection_summary(node)}). "
                 "Clone applies only to ↓ repos not yet on disk."
             )
+            repos = list(node.iter_repos())
+            if len(repos) == 1 and repos[0].local_path:
+                self.log_msg(f"  already on disk at: {repos[0].local_path}")
             return
 
         def go(choice: str | None) -> None:
