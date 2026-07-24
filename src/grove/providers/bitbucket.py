@@ -12,6 +12,18 @@ class BitbucketProvider(Provider):
     def _auth_headers(self) -> dict:
         return {}  # uses HTTP basic auth instead
 
+    def _auth_hint(self) -> str:
+        return (
+            "  • Bitbucket basic auth needs a MATCHING user/token pair:\n"
+            "      – API token  → user = your Atlassian EMAIL\n"
+            "      – App password → user = your Bitbucket USERNAME (not email)\n"
+            "  • an API token must be created WITH SCOPES (id.atlassian.com → "
+            "'Create API token with scopes'): read:repository:bitbucket, "
+            "read:project:bitbucket, read:workspace:bitbucket — a plain "
+            "scopeless API token is REJECTED by the Bitbucket API\n"
+            "  • the API bypasses SSO/Google login; that password never works here"
+        )
+
     def _auth(self):
         if self.root.user and self.root.token:
             return (self.root.user, self.root.token)
@@ -25,7 +37,7 @@ class BitbucketProvider(Provider):
         """Bitbucket uses a 'next' field in the body (not Link headers)."""
         auth = self._auth()
         while url:
-            resp = self.session.get(url, params=params, auth=auth, timeout=30)
+            resp = self._get(url, params=params, auth=auth)
             self._check(resp)
             data = resp.json()
             yield from data.get("values", [])

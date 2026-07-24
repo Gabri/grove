@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
+import requests
 
 from grove.config import RootSpec
 from grove.models import NodeKind
+from grove.providers.base import AuthError, ProviderError
+from grove.providers.bitbucket import BitbucketProvider
 from grove.providers.github import GitHubProvider
 from grove.providers.gitlab import GitLabProvider
 
@@ -112,3 +117,71 @@ def test_gitlab_nested_groups():
     p1 = next(r for r in node.iter_repos() if r.name == "p1")
     # credential-free URL: token must never be embedded
     assert p1.clone_url == "https://gl.test/top/p1.git"
+
+
+def _resp(status: int):
+    r = Mock(spec=requests.Response)
+    r.status_code = status
+    return r
+
+
+def _provider():
+    return GitHubProvider(RootSpec(provider="github", token="t", options={"org": "a"}))
+
+
+def test_get_retries_transient_5xx():
+    """A transient 503 (Bitbucket edge / proxy) is retried, then succeeds."""
+    p = _provider()
+    p.session.get = Mock(side_effect=[_resp(503), _resp(503), _resp(200)])
+    with patch("grove.providers.base.time.sleep") as sleep:
+        resp = p._get("http://x")
+    assert resp.status_code == 200
+    assert p.session.get.call_count == 3
+    assert sleep.call_count == 2  # backoff between the three attempts
+
+
+def test_get_returns_last_5xx_after_exhausting_retries():
+    """Persistent 503 returns the final response for _check to format."""
+    p = _provider()
+    p.session.get = Mock(return_value=_resp(503))
+    with patch("grove.providers.base.time.sleep"):
+        resp = p._get("http://x")
+    assert resp.status_code == 503
+    assert p.session.get.call_count == p.MAX_RETRIES + 1
+
+
+def test_get_retries_network_errors_then_raises():
+    """Connection errors retry, then surface as a ProviderError."""
+    p = _provider()
+    p.session.get = Mock(side_effect=requests.ConnectionError("boom"))
+    with patch("grove.providers.base.time.sleep"):
+        with pytest.raises(ProviderError, match="network error"):
+            p._get("http://x")
+    assert p.session.get.call_count == p.MAX_RETRIES + 1
+
+
+def test_get_does_not_retry_4xx():
+    """A 401 is not transient — return immediately, no retry."""
+    p = _provider()
+    p.session.get = Mock(return_value=_resp(401))
+    with patch("grove.providers.base.time.sleep") as sleep:
+        resp = p._get("http://x")
+    assert resp.status_code == 401
+    assert p.session.get.call_count == 1
+    assert sleep.call_count == 0
+
+
+def test_bitbucket_401_hint_mentions_scopes_and_email():
+    """Bitbucket auth error must point at the scopeless-token / email pitfall."""
+    p = BitbucketProvider(RootSpec(provider="bitbucket", token="t", options={}))
+    resp = _resp(401)
+    resp.headers = {}
+    resp.url = "https://api.bitbucket.org/2.0/workspaces/ws/projects"
+    with pytest.raises(AuthError) as ei:
+        p._check(resp)
+    msg = str(ei.value)
+    assert "WITH SCOPES" in msg
+    assert "EMAIL" in msg
+    assert "USERNAME" in msg
+    # generic GitLab wording must not leak into the Bitbucket message
+    assert "gitlab.com" not in msg
