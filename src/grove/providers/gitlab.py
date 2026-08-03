@@ -12,7 +12,9 @@ class GitLabProvider(Provider):
     name = "gitlab"
 
     def _auth_headers(self) -> dict:
-        return {"PRIVATE-TOKEN": self.root.token or ""}
+        # no token = anonymous scan of public groups; an empty header is worse
+        # than none (GitLab rejects it outright)
+        return {"PRIVATE-TOKEN": self.root.token} if self.root.token else {}
 
     @property
     def base_url(self) -> str:

@@ -70,27 +70,32 @@ class GroveApp(App):
         border: thick $primary; background: $panel;
     }
     #form-box {
-        width: 72; max-height: 90%; padding: 1 2;
+        width: 72; max-height: 100%; padding: 0 2;
         border: thick $primary; background: $panel;
     }
     #form-box-wide {
-        width: 72; max-height: 90%; padding: 1 2;
+        width: 72; max-height: 100%; padding: 0 2;
         border: thick $primary; background: $panel;
     }
-    #keys-list { height: auto; min-height: 3; max-height: 8; border: round $secondary; margin: 0 0 1 0; }
+    #keys-list { height: auto; min-height: 3; max-height: 8; border: round $secondary; }
+    #keys-buttons { height: auto; align: left middle; }
+    #keys-buttons Button { margin: 0 1 0 0; min-width: 12; }
+    #ssh-hint { margin: 0; }
+    Input:disabled, Select:disabled { opacity: 0.5; }
     #ws-box {
         width: 72; height: 80%; padding: 1 2;
         border: thick $primary; background: $panel;
     }
     #ws-list { height: 1fr; border: round $secondary; margin: 1 0; }
     #form-title { text-style: bold; }
-    #form-help, #form-error, #ws-hint, #ws-detail { margin: 1 0; }
+    #form-help, #ws-hint, #ws-detail { margin: 1 0; }
+    #form-error { height: auto; margin: 0; }
     .field-label { margin-top: 1; }
     .field-help { color: $text-muted; }
-    #confirm-buttons { height: auto; align: center middle; margin-top: 1; }
+    #confirm-buttons { height: auto; align: center middle; }
     #confirm-buttons Button { margin: 0 1; }
-    Input, Select, TextArea { margin: 1 0; }
-    #roots { height: 5; }
+    Input, Select, TextArea { margin: 0; }
+    #roots { height: 4; }
     """
 
     BINDINGS = [
@@ -558,6 +563,15 @@ class GroveApp(App):
     def _discover_worker(self) -> None:
         assert self.config is not None and self.vault is not None
         try:
+            # discovery always goes through the provider REST API — an SSH key
+            # authenticates git, never the API
+            anon = sorted({r.provider for r in self.config.roots if not r.token})
+            if anon:
+                self.call_from_thread(
+                    self.log_msg,
+                    f"note: no API token for {', '.join(anon)} — scanning "
+                    "anonymously, only PUBLIC repos are visible (rate-limited)",
+                )
             try:
                 remote_roots = discover_remote(self.config)
             except Exception as e:  # noqa: BLE001 - surface any provider error

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import (
@@ -66,6 +67,28 @@ def parse_root_url(provider: str, line: str) -> tuple[dict, str | None]:
         key, _, val = line.partition("=")
         return {key.strip(): val.strip()}, None
     return {_DEFAULT_ROOT_KEY[provider]: line}, None
+
+
+def normalize_base_url(provider: str, text: str) -> str | None:
+    """Normalise a hand-typed base URL; None when it is the provider's public host.
+
+    Accepts a bare host ('ghe.corp.com') or a full URL, and appends GitHub
+    Enterprise's '/api/v3' when missing.
+    """
+    from urllib.parse import urlsplit
+
+    text = text.strip().rstrip("/")
+    if not text:
+        return None
+    if not text.startswith(("http://", "https://")):
+        text = f"https://{text}"
+    u = urlsplit(text)
+    if u.netloc == _DEFAULT_HOST.get(provider):
+        return None
+    path = u.path.rstrip("/")
+    if provider == "github" and not path:
+        path = "/api/v3"
+    return f"{u.scheme}://{u.netloc}{path}"
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -253,10 +276,12 @@ class TextPromptScreen(ModalScreen[str | None]):
 class WorkspaceFormScreen(ModalScreen[Workspace | None]):
     """Create or edit a workspace: name, folder, protocol, and provider keys."""
 
+    # ctrl+a / ctrl+e are Input's "go to start / end" — claim them with
+    # priority so the key shortcuts also work while typing in a field.
     BINDINGS = [
         ("escape", "cancel", "Cancel"),
-        ("ctrl+a", "add_key", "Add key"),
-        ("ctrl+e", "edit_key", "Edit key"),
+        Binding("ctrl+a", "add_key", "Add key", priority=True),
+        Binding("ctrl+e", "edit_key", "Edit key", priority=True),
         ("delete", "delete_key", "Remove key"),
     ]
 
@@ -288,29 +313,41 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
                 placeholder=f"local folder — empty = vault default ({self._vault_default})",
                 id="base",
             )
-            yield Label("clone protocol:")
+            proto = ex.protocol if ex else "https"
             yield Select(
                 [("HTTPS (token auth)", "https"), ("SSH (key auth)", "ssh")],
-                value=(ex.protocol if ex else "https"),
+                value=proto,
                 id="protocol",
                 allow_blank=False,
             )
+            is_https = proto != "ssh"
+            yield Static("", id="ssh-hint", classes="field-help")
+            # keys come before the SSH block: under HTTPS that block is hidden,
+            # so the list stays visible without scrolling on short terminals
+            yield Label(
+                "keys — one per provider:  "
+                "[dim]ctrl+a=add  enter=edit  del=remove[/]",
+                markup=True,
+                classes="field-label",
+            )
+            yield ListView(id="keys-list")
+            with Horizontal(id="keys-buttons"):
+                yield Button("+ Add key", id="add-key")
+                yield Button("Edit", id="edit-key")
+                yield Button("Remove", id="del-key")
             yield Input(
                 value=ex.ssh_key or "" if ex else "",
                 placeholder="SSH private key path (e.g. ~/.ssh/id_ed25519) — empty = use agent",
                 id="ssh-key",
+                disabled=is_https,
             )
             yield Input(
                 value=ex.ssh_pass or "" if ex else "",
                 placeholder="SSH key passphrase (stored encrypted) — empty if none",
                 password=True,
                 id="ssh-pass",
+                disabled=is_https,
             )
-            yield Label(
-                "keys:  [dim]ctrl+a=add  enter=edit  del=remove[/]",
-                markup=True,
-            )
-            yield ListView(id="keys-list")
             yield Static("", id="form-error")
             with Horizontal(id="confirm-buttons"):
                 yield Button(btn, variant="primary", id="ok")
@@ -318,12 +355,32 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
 
     def on_mount(self) -> None:
         self._refresh_keys()
+        self._sync_ssh_fields()
+
+    def _is_ssh(self) -> bool:
+        return str(self.query_one("#protocol", Select).value) == "ssh"
+
+    def _sync_ssh_fields(self) -> None:
+        """SSH key/passphrase apply to SSH only — hide them under HTTPS."""
+        ssh = self._is_ssh()
+        for wid in ("#ssh-key", "#ssh-pass"):
+            field = self.query_one(wid, Input)
+            field.disabled = not ssh
+            field.display = ssh
+        hint = self.query_one("#ssh-hint", Static)
+        hint.display = not ssh
+        hint.update("[dim]HTTPS clones with the provider token below.[/]")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "protocol":
+            self._sync_ssh_fields()
 
     def _refresh_keys(self, keep_idx: int = 0) -> None:
         lv = self.query_one("#keys-list", ListView)
         lv.clear()
         if not self._providers:
             lv.append(ListItem(Label("[dim]no keys yet — press ctrl+a to add[/]", markup=True)))
+            lv.index = 0  # keep the row selectable: enter on it opens "add key"
             return
         for p in self._providers:
             n_roots = len(p.roots) if p.roots else 0
@@ -344,7 +401,11 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         if event.list_view.id == "keys-list":
             event.stop()
-            self.action_edit_key()
+            # empty list shows a placeholder row — enter on it means "add"
+            if not self._providers:
+                self.action_add_key()
+            else:
+                self.action_edit_key()
 
     def action_add_key(self) -> None:
         def done(cred: ProviderCred | None) -> None:
@@ -381,14 +442,28 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
         if event.button.id == "cancel":
             self.dismiss(None)
             return
+        if event.button.id == "add-key":
+            self.action_add_key()
+            return
+        if event.button.id == "edit-key":
+            self.action_edit_key()
+            return
+        if event.button.id == "del-key":
+            self.action_delete_key()
+            return
+        if event.button.id != "ok":
+            return
         name = self.query_one("#name", Input).value.strip()
         if not name:
             self.query_one("#form-error", Static).update("[red]name required[/]")
             return
         base = self.query_one("#base", Input).value.strip() or None
         protocol = str(self.query_one("#protocol", Select).value)
-        ssh_key = self.query_one("#ssh-key", Input).value.strip() or None
-        ssh_pass = self.query_one("#ssh-pass", Input).value or None
+        # HTTPS authenticates with the provider token — never carry SSH settings
+        ssh_key = ssh_pass = None
+        if protocol == "ssh":
+            ssh_key = self.query_one("#ssh-key", Input).value.strip() or None
+            ssh_pass = self.query_one("#ssh-pass", Input).value or None
         known = self._existing.known_repos if self._existing else []
         self.dismiss(
             Workspace(
@@ -406,19 +481,16 @@ class WorkspaceFormScreen(ModalScreen[Workspace | None]):
         self.dismiss(None)
 
 
-def _roots_to_text(roots: list[dict], base_url: str | None = None) -> str:
+def _roots_to_text(roots: list[dict]) -> str:
     """Convert stored roots back to editable text, one line per root.
 
-    When base_url is set (self-hosted instance), reconstruct full URLs so they
-    can be re-parsed by parse_root_url and the base_url is preserved.
+    The base URL lives in its own field, so roots stay bare paths here.
     """
     lines = []
     for r in roots:
         if len(r) == 1:
             key, val = next(iter(r.items()))
-            if base_url and key in _DEFAULT_ROOT_KEY.values():
-                lines.append(f"{base_url}/{val}")
-            elif key in _DEFAULT_ROOT_KEY.values():
+            if key in _DEFAULT_ROOT_KEY.values():
                 lines.append(val)
             else:
                 lines.append(f"{key}={val}")
@@ -450,35 +522,57 @@ class CredentialFormScreen(ModalScreen[ProviderCred | None]):
             )
             yield Input(
                 value=ex.label if ex else "",
-                placeholder="label (e.g. work, personal)", id="label",
+                placeholder="label (optional — defaults to the provider name)",
+                id="label",
             )
             yield Input(
                 value=ex.user if ex else "",
-                placeholder="user (bitbucket only)", id="user",
+                placeholder="bitbucket account user", id="user",
             )
             yield Input(
                 value=ex.token if ex else "",
-                password=True, placeholder="token / app password", id="token",
+                password=True,
+                placeholder="API token — empty = public repos only",
+                id="token",
+            )
+            yield Input(
+                value=ex.base_url or "" if ex else "",
+                placeholder="base URL — empty = public host (github.com/…)",
+                id="base-url",
             )
             yield Label("roots — what to scan (one per line):",
                         classes="field-label")
             yield Static(
-                "[dim]Easiest: paste the full group/org URL, e.g.\n"
-                "  https://gitlab.com/acme/team/platform\n"
-                "and base_url + group are filled for you.\n"
-                "Or a bare path 'team/platform' (gitlab group + subgroups), "
-                "'acme' (github org), or 'org=acme' / 'user=me' / "
-                "'workspace=ws'.[/]",
+                "[dim]Paste a group/org URL (https://gitlab.com/acme/team) — "
+                "base URL + group get filled in — or a bare path "
+                "'team/platform' / 'acme', or 'org=acme' / 'workspace=ws'.[/]",
                 classes="field-help",
             )
             yield TextArea(
-                text=_roots_to_text(ex.roots, ex.base_url) if ex else "",
+                text=_roots_to_text(ex.roots) if ex else "",
                 id="roots",
             )
             yield Static("", id="form-error")
             with Horizontal(id="confirm-buttons"):
                 yield Button(btn, variant="primary", id="ok")
                 yield Button("Cancel", id="cancel")
+
+    def on_mount(self) -> None:
+        self._sync_provider_fields()
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id == "provider":
+            self._sync_provider_fields()
+
+    def _sync_provider_fields(self) -> None:
+        """'user' is a Bitbucket-only field; the base URL hint is per provider."""
+        provider = self.query_one("#provider", Select).value
+        user = self.query_one("#user", Input)
+        user.display = provider == "bitbucket"
+        host = _DEFAULT_HOST.get(str(provider), "the public host")
+        self.query_one("#base-url", Input).placeholder = (
+            f"base URL of a self-hosted instance — empty = {host}"
+        )
 
     def _parse_roots(self, provider: str, text: str) -> tuple[list[dict], str | None]:
         """Return (roots, derived_base_url) — base_url from the first URL pasted."""
@@ -501,27 +595,28 @@ class CredentialFormScreen(ModalScreen[ProviderCred | None]):
         if provider == Select.BLANK:
             err.update("[red]pick a provider[/]")
             return
-        label = self.query_one("#label", Input).value.strip()
+        # label is cosmetic (it names the key in listings); the token is only
+        # needed for private repos — public groups/orgs scan anonymously
+        label = self.query_one("#label", Input).value.strip() or str(provider)
         token = self.query_one("#token", Input).value.strip()
-        if not label:
-            err.update("[red]label required[/]")
-            return
-        if not token:
-            err.update("[red]token required[/]")
-            return
         roots, derived_base = self._parse_roots(
             provider, self.query_one("#roots", TextArea).text
         )
         if not roots:
             err.update("[red]add at least one root[/]")
             return
+        # a typed base URL wins; otherwise fall back to one derived from a
+        # pasted root URL
+        typed_base = self.query_one("#base-url", Input).value
+        base_url = normalize_base_url(provider, typed_base) or derived_base
+        user = self.query_one("#user", Input).value.strip() or None
         self.dismiss(
             ProviderCred(
                 provider=provider,
                 label=label,
                 token=token,
-                user=self.query_one("#user", Input).value.strip() or None,
-                base_url=derived_base,
+                user=user if provider == "bitbucket" else None,
+                base_url=base_url,
                 roots=roots,
             )
         )

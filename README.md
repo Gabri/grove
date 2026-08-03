@@ -128,20 +128,31 @@ A single form for all workspace settings:
 - **name** — workspace identifier
 - **local folder** — clone base dir (empty = vault default `~/repos`)
 - **clone protocol** — `HTTPS (token auth)` or `SSH (key auth)`
-- **SSH private key path** — path to the identity file used for git operations
-  (e.g. `~/.ssh/id_ed25519`); leave empty to use the system SSH agent
-- **SSH key passphrase** — if the key is passphrase-protected, store the
-  passphrase here (encrypted in the vault, like tokens); grove supplies it to
-  ssh non-interactively, so no `ssh-agent` / `ssh-add` is needed
-- **keys** — provider API credentials (one per provider):
+- **keys** — provider API credentials (one per provider), via the
+  `+ Add key` / `Edit` / `Remove` buttons or:
   - `ctrl+a` — add a new key
-  - `enter` — edit selected key
+  - `enter` — edit selected key (`enter` on the empty list adds one)
   - `del` — remove selected key
+- the two **SSH** fields below only appear when the protocol is `SSH`; HTTPS
+  workspaces authenticate with the provider token and never use them:
+  - **SSH private key path** — identity file used for git operations
+    (e.g. `~/.ssh/id_ed25519`); leave empty to use the system SSH agent
+  - **SSH key passphrase** — if the key is passphrase-protected, store the
+    passphrase here (encrypted in the vault, like tokens); grove supplies it to
+    ssh non-interactively, so no `ssh-agent` / `ssh-add` is needed
 
 ### Adding / editing a key
 
-Pick provider, give it a **label** (e.g. `work`, `personal`), the token /
-app-password, the `base_url`, and the **roots** (one per line).
+Pick provider and the **roots** (one per line). Everything else is optional:
+
+- **label** (e.g. `work`, `personal`) — cosmetic, names the key in listings;
+  empty = the provider name
+- **token / app-password** — needed for **private** repos and higher API rate
+  limits. Empty = anonymous scan: only **public** repos are listed (grove logs a
+  note). Discovery always uses the provider **REST API**, so an SSH key never
+  substitutes for a token — SSH only authenticates the git transport.
+- **base URL** — empty = the provider's public host
+- **user** — bitbucket only (shown for that provider)
 
 - **roots** are the **remote** groups/orgs to scan, *not* a local folder:
 
@@ -160,8 +171,10 @@ app-password, the `base_url`, and the **roots** (one per line).
   https://github.com/orgs/acme              # github org
   ```
 
-- **base_url** is **required for self-hosted / SSO GitLab** (e.g.
-  `https://gitlab.client.com`). Leave empty only for gitlab.com. The API uses
+- **base URL** is **required for self-hosted / SSO GitLab** (e.g.
+  `https://gitlab.client.com`) and for GitHub Enterprise (a bare host is
+  accepted — grove appends `/api/v3`). A typed base URL wins over one derived
+  from a pasted root URL. Leave empty for gitlab.com / github.com. The API uses
   your token directly and **bypasses SSO (FortiAuth/SAML)** — but the token must
   be valid, unexpired, and have scope **`read_api`** (or `api`).
 

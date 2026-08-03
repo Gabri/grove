@@ -185,3 +185,15 @@ def test_bitbucket_401_hint_mentions_scopes_and_email():
     assert "USERNAME" in msg
     # generic GitLab wording must not leak into the Bitbucket message
     assert "gitlab.com" not in msg
+
+
+def test_anonymous_discovery_sends_no_auth_headers():
+    """No token = public-repo scan: never send an empty auth header."""
+    from grove.providers.github import GitHubProvider
+    from grove.providers.gitlab import GitLabProvider
+
+    gh = GitHubProvider(RootSpec(provider="github", options={"org": "acme"}))
+    assert "Authorization" not in gh.session.headers
+
+    gl = GitLabProvider(RootSpec(provider="gitlab", options={"group": "acme"}))
+    assert "PRIVATE-TOKEN" not in gl.session.headers
