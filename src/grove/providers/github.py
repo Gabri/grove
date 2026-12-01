@@ -22,12 +22,19 @@ class GitHubProvider(Provider):
     def discover(self) -> RemoteNode:
         org = self.root["org"]
         user = self.root["user"]
+        params: dict = {"per_page": 100}
         if org:
             list_url = f"{self.api}/orgs/{org}/repos"
             root_name = org
         elif user:
-            list_url = f"{self.api}/users/{user}/repos"
             root_name = user
+            if self._token_login() == str(user).lower():
+                # /users/{u}/repos only ever lists PUBLIC repos; the token
+                # owner's private ones come from /user/repos
+                list_url = f"{self.api}/user/repos"
+                params["affiliation"] = "owner"
+            else:
+                list_url = f"{self.api}/users/{user}/repos"
         else:
             raise ProviderError("github root: need 'org' or 'user'")
 
@@ -37,10 +44,22 @@ class GitHubProvider(Provider):
             path=root_name,
             provider=self.name,
         )
-        for page in self._paginate_links(list_url, params={"per_page": 100}):
+        for page in self._paginate_links(list_url, params=params):
             for repo in page:
                 node.children.append(self._repo_node(repo, root_name))
         return node
+
+    def _token_login(self) -> str | None:
+        """Lowercased login of the token's owner, or None (no/limited token)."""
+        if not self.root.token:
+            return None
+        try:
+            resp = self._get(f"{self.api}/user")
+            self._check(resp)
+            login = resp.json().get("login")
+        except (ProviderError, ValueError):
+            return None
+        return login.lower() if isinstance(login, str) else None
 
     def _repo_node(self, repo: dict, parent_path: str) -> RemoteNode:
         rpath = f"{parent_path}/{repo['name']}"
@@ -53,4 +72,5 @@ class GitHubProvider(Provider):
             provider=self.name,
             clone_url=url,
             web_url=repo.get("html_url"),
+            archived=bool(repo.get("archived")),
         )

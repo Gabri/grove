@@ -141,6 +141,7 @@ def _convert(
             clone_url=node.clone_url,
             web_url=node.web_url,
             is_new=is_new,
+            archived=node.archived,
         )
         if u.local_path is not None and git_ops.is_git_repo(u.local_path):
             pending.append(u)  # status computed later (possibly in parallel)

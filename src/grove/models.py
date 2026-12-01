@@ -34,6 +34,7 @@ class RemoteNode:
     provider: str
     clone_url: str | None = None  # only for REPO
     web_url: str | None = None
+    archived: bool = False  # read-only on the remote (GitLab/GitHub archive)
     children: list[RemoteNode] = field(default_factory=list)
 
     def iter_repos(self):
@@ -100,6 +101,7 @@ class UnifiedNode:
     is_new: bool = False  # appeared on remote since last saved state
     remote_mismatch: bool = False  # local origin protocol differs from workspace setting
     op_error: str | None = None  # last failed clone/update/pull on this repo
+    archived: bool = False  # archived on the remote
     children: list[UnifiedNode] = field(default_factory=list)
 
     def iter_repos(self):

@@ -47,6 +47,9 @@ Keys live in an **encrypted vault** (master password) and are organised into
     not contain it (you're behind, or it was tagged on another branch). Tags
     are fetched from the remote and a tag moved there overwrites the local one.
   - `(empty repo)` — no commits yet
+  - `archived` — archived on the remote (GitLab/GitHub). Listed so existing
+    clones aren't flagged local-only; bulk clone (`c` on a folder, `U`)
+    skips them, `c` on the repo itself clones it
 - **New-over-time** — a `NEW` badge marks repos absent on your previous run.
 - **Easy update** — `git pull --ff-only` on one repo or all out-of-sync ones.
   Repos with uncommitted changes (`✎`) prompt for **stash & pull** or skip.
@@ -107,7 +110,7 @@ On first launch you set a master password, then create a workspace and add a key
 | `f` | fetch sync status again (`git fetch`, parallel) for cloned repos — also runs automatically after `r` |
 | `c` | clone selected repo / subtree — full or shallow (`--depth 1`) |
 | `u` | update (ff-only) selected repo / subtree; prompts stash if dirty |
-| `U` | update + clone everything under the selected node (with confirm) |
+| `U` | update + clone every repo in the focused folder — on a repo, the folder containing it (top-level repos: the whole root). Confirm popup lists what will be pulled/cloned and what is skipped (local changes, archived); honours the `/` filter |
 | `B` | switch branch on selected repo (popup with branch list) |
 | `R` | rewrite origin URLs of cloned repos to match workspace protocol |
 | `s` | open a shell at the selected repo/group path |
@@ -168,7 +171,7 @@ Pick provider and the **roots** (one per line). Everything else is optional:
   ```
   team/platform        # gitlab group (+ its subgroups), shorthand
   org=acme             # github org
-  user=me              # github user
+  user=me              # github user (your own login + token: private repos too)
   workspace=myws       # bitbucket workspace
   ```
 

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import webbrowser
+from collections.abc import Iterable
 from pathlib import Path
 
 from textual import work
@@ -626,6 +627,7 @@ class GroveApp(App):
         row("state", state, state_style)
         row("remote path", node.path if node.provider else None)
         row("web", node.web_url)
+        row("archived", "yes — read-only on the remote" if node.archived else None)
         row("clone url", node.clone_url)
         row("local path", str(node.local_path) if node.local_path else None)
 
@@ -900,10 +902,13 @@ class GroveApp(App):
         node = self._selected()
         if node is None or self.config is None:
             return
+        # archived repos are cloned only when selected on their own
         targets = [
             r
             for r in node.iter_repos()
-            if r.state is NodeState.MISSING_LOCAL and r.clone_url
+            if r.state is NodeState.MISSING_LOCAL
+            and r.clone_url
+            and (not r.archived or r is node)
         ]
         if not targets:
             self.log_msg(
@@ -940,7 +945,7 @@ class GroveApp(App):
         node = self._selected()
         if node is None:
             return
-        targets = self._updatable(node)
+        targets = self._updatable(node.iter_repos())
         dirty = [
             r for r in node.iter_repos()
             if r.state is NodeState.OUT_OF_SYNC
@@ -997,25 +1002,67 @@ class GroveApp(App):
             self.call_from_thread(self.log_msg, "Nothing to update after stash.")
             self.call_from_thread(self._rebuild_tree)
 
+    def _update_all_scope(self) -> UnifiedNode | None:
+        """Folder U works on: the focused group, or the folder containing the
+        focused repo — for top-level repos (single root flattened into the
+        tree) that is the root group itself."""
+        if self.forest is None:
+            return None
+        cur = self.query_one("#tree", Tree).cursor_node
+        if cur is None or cur.data is None:
+            return self.forest
+        if cur.data.kind is NodeKind.GROUP:
+            return cur.data
+        parent = cur.parent
+        if parent is not None and parent.data is not None:
+            return parent.data
+        real = [c for c in self.forest.children if c.path != "__local_only__"]
+        return real[0] if len(real) == 1 else self.forest
+
     def action_update_all(self) -> None:
-        scope = self._selected() or self.forest
+        scope = self._update_all_scope()
         if scope is None:
             return
-        to_update = self._updatable(scope)
+        # with a filter active, act only on what is shown
+        repos = [r for r in scope.iter_repos() if self._node_visible(r)]
+        to_update = self._updatable(repos)
         to_clone = [
-            r for r in scope.iter_repos()
-            if r.state is NodeState.MISSING_LOCAL and r.clone_url
+            r for r in repos
+            if r.state is NodeState.MISSING_LOCAL and r.clone_url and not r.archived
         ]
-        if not to_update and not to_clone:
-            self.log_msg("Everything up to date in selection.")
-            return
+        dirty = [
+            r for r in repos
+            if r.state is NodeState.OUT_OF_SYNC and r.status and r.status.dirty
+            and r.status.behind > 0
+        ]
+        archived = [
+            r for r in repos if r.state is NodeState.MISSING_LOCAL and r.archived
+        ]
         scope_label = scope.name if scope is not self.forest else "all"
+        if not to_update and not to_clone:
+            self.log_msg(
+                f"Nothing to update/clone in '{scope_label}' "
+                f"({self._selection_summary(scope)})."
+            )
+            return
 
-        parts: list[str] = []
+        lines: list[str] = []
         if to_update:
-            parts.append(f"pull {len(to_update)} out-of-sync repo(s)")
+            lines.append(f"pull {len(to_update)} out-of-sync repo(s):")
+            lines += [f"  • {r.name}" for r in to_update[:8]]
+            if len(to_update) > 8:
+                lines.append(f"  … and {len(to_update) - 8} more")
         if to_clone:
-            parts.append(f"clone {len(to_clone)} missing repo(s)")
+            lines.append(f"clone {len(to_clone)} missing repo(s):")
+            lines += [f"  • {r.name}" for r in to_clone[:8]]
+            if len(to_clone) > 8:
+                lines.append(f"  … and {len(to_clone) - 8} more")
+        if dirty:
+            lines.append(
+                f"skipped: {len(dirty)} with local changes (u on each to stash & pull)"
+            )
+        if archived:
+            lines.append(f"skipped: {len(archived)} archived (c clones one)")
 
         def go(confirmed: bool) -> None:
             if confirmed:
@@ -1023,8 +1070,8 @@ class GroveApp(App):
 
         self.push_screen(
             ConfirmScreen(
-                "Update + Clone",
-                f"Under '{scope_label}': {' and '.join(parts)}?",
+                f"Update all in '{scope_label}'",
+                escape("\n".join(lines)),
                 "OK",
             ),
             go,
@@ -1078,10 +1125,10 @@ class GroveApp(App):
         self.call_from_thread(self._rebuild_tree)
 
     @staticmethod
-    def _updatable(node: UnifiedNode) -> list[UnifiedNode]:
+    def _updatable(repos: Iterable[UnifiedNode]) -> list[UnifiedNode]:
         return [
             r
-            for r in node.iter_repos()
+            for r in repos
             if r.state is NodeState.OUT_OF_SYNC
             and r.local_path
             and r.status

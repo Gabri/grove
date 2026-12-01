@@ -66,6 +66,8 @@ def repo_label(node: UnifiedNode) -> Text:
     label = Text()
     label.append(f"{glyph} ", style=style)
     label.append(node.name, style=style)
+    if node.archived:
+        label.append("  archived", style="dim italic")
 
     if st and st.branch:
         branch_style = "dim" if st.branch in DEFAULT_BRANCHES else "bold yellow"

@@ -45,10 +45,11 @@ class GitLabProvider(Provider):
             web_url=meta.get("web_url"),
         )
 
-        # direct projects
+        # direct projects — archived ones included (flagged), otherwise their
+        # existing local clones would show up as "local only"
         for page in self._paginate_links(
             f"{self.api}/groups/{gid}/projects",
-            params={"per_page": 100, "archived": "false", "with_shared": "false"},
+            params={"per_page": 100, "with_shared": "false"},
         ):
             for proj in page:
                 node.children.append(self._project_node(proj, node_path))
@@ -79,4 +80,5 @@ class GitLabProvider(Provider):
             provider=self.name,
             clone_url=url,
             web_url=proj.get("web_url"),
+            archived=bool(proj.get("archived")),
         )

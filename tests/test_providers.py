@@ -119,6 +119,67 @@ def test_gitlab_nested_groups():
     assert p1.clone_url == "https://gl.test/top/p1.git"
 
 
+def test_gitlab_includes_archived_projects_flagged():
+    root = RootSpec(provider="gitlab", token="t", options={"group": "top"})
+    seen_params: list = []
+
+    def fake_paginate(self, url, params=None):
+        if url.endswith("/groups/top"):
+            return iter([{"id": 1, "path": "top", "name": "Top"}])
+        if url.endswith("/projects"):
+            seen_params.append(params)
+            return iter([[
+                {"path": "live", "http_url_to_repo": "https://gitlab.com/top/live.git"},
+                {"path": "old", "archived": True,
+                 "http_url_to_repo": "https://gitlab.com/top/old.git"},
+            ]])
+        return iter([[]])
+
+    with patch.object(GitLabProvider, "_paginate_links", fake_paginate):
+        node = GitLabProvider(root).discover()
+    repos = {r.name: r for r in node.iter_repos()}
+    assert set(repos) == {"live", "old"}
+    assert repos["old"].archived and not repos["live"].archived
+    assert "archived" not in seen_params[0]  # not filtered server-side
+
+
+def _gh_user_discover(token_login: str | None, user: str = "me"):
+    root = RootSpec(provider="github", token="t", options={"user": user})
+    calls: list = []
+
+    def fake_paginate(self, url, params=None):
+        calls.append((url, params))
+        return iter([[{"name": "r", "clone_url": "https://github.com/me/r.git"}]])
+
+    with patch.object(GitHubProvider, "_paginate_links", fake_paginate), \
+         patch.object(GitHubProvider, "_token_login", return_value=token_login):
+        GitHubProvider(root).discover()
+    return calls[0]
+
+
+def test_github_own_user_lists_private_repos_via_user_endpoint():
+    url, params = _gh_user_discover("me", user="Me")
+    assert url == "https://api.github.com/user/repos"
+    assert params["affiliation"] == "owner"
+
+
+def test_github_other_user_uses_public_endpoint():
+    url, _ = _gh_user_discover("someone-else")
+    assert url == "https://api.github.com/users/me/repos"
+    url, _ = _gh_user_discover(None)
+    assert url == "https://api.github.com/users/me/repos"
+
+
+def test_github_token_login_failure_falls_back():
+    p = GitHubProvider(RootSpec(provider="github", token="t", options={"user": "me"}))
+    r = Mock(spec=requests.Response)
+    r.status_code = 401
+    r.headers = {"Content-Type": "application/json"}
+    r.url = "https://api.github.com/user"
+    p.session.get = Mock(return_value=r)
+    assert p._token_login() is None
+
+
 def _resp(status: int):
     r = Mock(spec=requests.Response)
     r.status_code = status

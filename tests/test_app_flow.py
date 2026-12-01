@@ -307,6 +307,66 @@ async def test_discover_auto_fetches_and_enter_explains_error(tmp_path):
             assert not isinstance(app.screen, RepoInfoScreen)
 
 
+async def test_update_all_on_top_level_repo_targets_its_folder(tmp_path):
+    """U on a repo sitting at the top of a flattened single root must act on
+    the whole folder (with confirm), not just on the focused repo."""
+    from grove.screens import ConfirmScreen
+
+    vpath = tmp_path / "vault.enc"
+    _seed_vault(vpath)
+
+    def fake(_config):
+        root = RemoteNode(NodeKind.GROUP, "clientx", "clientx", "gitlab")
+        for n in ("a", "b", "c"):
+            root.children.append(
+                RemoteNode(NodeKind.REPO, n, f"clientx/{n}", "gitlab",
+                           clone_url=f"https://h/{n}.git",
+                           archived=(n == "c"))
+            )
+        sub = RemoteNode(NodeKind.GROUP, "sub", "clientx/sub", "gitlab")
+        sub.children.append(
+            RemoteNode(NodeKind.REPO, "d", "clientx/sub/d", "gitlab",
+                       clone_url="https://h/d.git")
+        )
+        root.children.append(sub)
+        return [root]
+
+    with patch("grove.app.discover_remote", fake):
+        app = GroveApp(vpath)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            app.screen.query_one("#pw", Input).value = "secret-pw"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            tree = app.query_one("#tree", Tree)
+            tree.focus()
+            for line in range(tree.last_line + 1):
+                tree.cursor_line = line
+                if tree.cursor_node and tree.cursor_node.data.name == "a":
+                    break
+            assert tree.cursor_node.parent.data is None  # top level, flattened
+            await pilot.press("U")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            body = app.screen._body
+            assert "clientx" in app.screen._title
+            assert "clone 3 missing" in body  # a, b + sub/d; archived c skipped
+            assert "1 archived" in body
+
+            # inside a subfolder: only that folder
+            await pilot.press("escape")
+            await pilot.pause()
+            for line in range(tree.last_line + 1):
+                tree.cursor_line = line
+                if tree.cursor_node and tree.cursor_node.data.name == "d":
+                    break
+            await pilot.press("U")
+            await pilot.pause()
+            assert "sub" in app.screen._title
+            assert "clone 1 missing" in app.screen._body
+
+
 async def test_set_clone_base(tmp_path):
     vpath = tmp_path / "vault.enc"
     _seed_vault(vpath)
