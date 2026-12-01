@@ -367,6 +367,95 @@ async def test_update_all_on_top_level_repo_targets_its_folder(tmp_path):
             assert "clone 1 missing" in app.screen._body
 
 
+async def test_one_operation_at_a_time_while_update_all_runs(tmp_path):
+    """f during U must not start a concurrent fetch on the same repos; r is
+    queued until U ends; esc stops U after the repo in progress."""
+    import threading
+
+    from grove import app as appmod
+    from grove.models import NodeState, SyncStatus
+    from grove.screens import ConfirmScreen
+
+    vpath = tmp_path / "vault.enc"
+    _seed_vault(vpath)
+    discover_calls = []
+
+    def fake(_config):
+        discover_calls.append(1)
+        root = RemoteNode(NodeKind.GROUP, "clientx", "clientx", "gitlab")
+        for n in ("a", "b", "c"):
+            root.children.append(
+                RemoteNode(NodeKind.REPO, n, f"clientx/{n}", "gitlab",
+                           clone_url=f"https://h/{n}.git")
+            )
+        return [root]
+
+    gate = threading.Event()
+    updated: list[str] = []
+    fetched: list[str] = []
+
+    def slow_update(path, **_kw):
+        updated.append(path.name)
+        gate.wait(10)
+
+    def fake_status(path, do_fetch=False, **_kw):
+        if do_fetch:
+            fetched.append(path.name)
+        return SyncStatus(branch="main", fetched=do_fetch)
+
+    with patch("grove.app.discover_remote", fake), \
+         patch.object(appmod.git_ops, "update", slow_update), \
+         patch.object(appmod.git_ops, "sync_status", fake_status):
+        app = GroveApp(vpath)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            app.screen.query_one("#pw", Input).value = "secret-pw"
+            await pilot.press("enter")
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            for r in app.forest.iter_repos():  # pretend: cloned, behind
+                r.local_path = tmp_path / r.name
+                r.state = NodeState.OUT_OF_SYNC
+                r.status = SyncStatus(branch="main", behind=1, fetched=True)
+            msgs: list[str] = []
+            orig = app.log_msg
+            app.log_msg = lambda m, markup=False: (msgs.append(m), orig(m, markup))
+
+            app.query_one("#tree", Tree).focus()
+            await pilot.press("U")
+            await pilot.pause()
+            assert isinstance(app.screen, ConfirmScreen)
+            await pilot.click("#ok")
+            for _ in range(50):
+                await pilot.pause()
+                if updated:
+                    break
+            assert updated == ["a"] and app._busy == "update/clone"
+
+            await pilot.press("f")  # refused: no concurrent fetch
+            await pilot.pause()
+            assert any("Busy: update/clone" in m for m in msgs)
+            await pilot.press("r")  # queued
+            await pilot.pause()
+            assert app._queued_refresh
+            await pilot.press("escape")  # stop after current repo
+            await pilot.pause()
+            await pilot.click("#ok")
+            await pilot.pause()
+
+            gate.set()
+            for _ in range(100):
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                if app._busy is None and len(discover_calls) == 2:
+                    break
+            assert updated == ["a"]  # b, c not pulled after stop
+            assert not fetched or set(fetched) <= {"a", "b", "c"}
+            assert any(m == "Stopped." for m in msgs)
+            assert len(discover_calls) == 2  # queued refresh ran afterwards
+            assert app._busy is None and not app._queued_refresh
+
+
 async def test_set_clone_base(tmp_path):
     vpath = tmp_path / "vault.enc"
     _seed_vault(vpath)

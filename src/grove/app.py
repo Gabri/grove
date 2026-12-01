@@ -192,7 +192,11 @@ class GroveApp(App):
         self.config: Config | None = None
         self.forest: UnifiedNode | None = None
         self._filter: str = ""
-        self._syncing: bool = False  # True while _discover_worker or _fetch_worker runs
+        # One git/network operation at a time: concurrent fetch + pull on the
+        # same repos race on git locks and overwrite each other's results.
+        self._busy: str | None = None  # name of the running operation
+        self._syncing: bool = False  # "keep going" flag; esc clears it
+        self._queued_refresh: bool = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -466,8 +470,11 @@ class GroveApp(App):
             return
         current = node.status.branch if node.status else None
 
+        if not self._idle():
+            return
+
         def done(branch: str | None) -> None:
-            if branch is None or branch == current:
+            if branch is None or branch == current or not self._idle():
                 return
             try:
                 git_ops.checkout(node.local_path, branch)
@@ -725,13 +732,74 @@ class GroveApp(App):
         if self.config is None:
             self.log_msg("No active workspace. Press 'w'.")
             return
+        if self._busy is not None:
+            # e.g. workspace switched while a cancelled sync winds down
+            self._queued_refresh = True
+            self.log_msg(f"Refresh queued: starts when {self._busy} finishes.")
+            return
+        self._begin_op("discovery")
         self.query_one("#tree", Tree).loading = True
-        self._syncing = True
         self.log_msg("Discovering remote tree…  [dim](esc to cancel)[/]", markup=True)
         self._discover_worker()
 
+    # ---- operation guard -------------------------------------------------
+    def _idle(self) -> bool:
+        """True if no operation runs; otherwise say so in the log."""
+        if self._busy is None:
+            return True
+        self.log_msg(
+            f"Busy: {self._busy} still running — wait for it to finish "
+            "(esc stops it)."
+        )
+        return False
+
+    def _begin_op(self, name: str) -> bool:
+        if not self._idle():
+            return False
+        self._busy = name
+        self._syncing = True
+        return True
+
+    def _end_op(self, chain=None) -> None:
+        """Mark the operation finished; run a queued refresh, else `chain`."""
+        self._busy = None
+        self._syncing = False
+        self._set_loading(False)
+        if self._queued_refresh:
+            self._queued_refresh = False
+            self.action_refresh()
+        elif chain is not None:
+            chain()
+
+    def _run_bulk(
+        self,
+        to_update: list[UnifiedNode],
+        to_clone: list[UnifiedNode],
+        depth: int | None = None,
+    ) -> None:
+        if self._begin_op("update/clone"):
+            self._bulk_worker(to_update, to_clone, depth=depth)
+
     def action_cancel_sync(self) -> None:
-        if not self._syncing:
+        if self._busy is None or not self._syncing:
+            return
+        if self._busy not in ("discovery", "fetch"):
+            busy = self._busy
+
+            def on_stop(ok: bool) -> None:
+                if ok and self._busy == busy and self._syncing:
+                    self._syncing = False
+                    self.log_msg(f"Stopping {busy} after the current repo…")
+
+            self.push_screen(
+                ConfirmScreen(
+                    f"Stop {busy}?",
+                    "Repos already done stay done; the one in progress is "
+                    "finished first.",
+                    "Stop",
+                ),
+                on_stop,
+            )
             return
 
         def on_confirm(ok: bool) -> None:
@@ -750,7 +818,9 @@ class GroveApp(App):
             on_confirm,
         )
 
-    @work(thread=True, exclusive=True)
+    # not exclusive: _begin_op already serialises operations, and exclusive
+    # would cancel the previous worker while it is still in its finally
+    @work(thread=True)
     def _discover_worker(self) -> None:
         assert self.config is not None and self.vault is not None
         auto_fetch = False
@@ -808,16 +878,14 @@ class GroveApp(App):
                 + (". Checking against remote…" if auto_fetch else "."),
             )
         finally:
-            self._syncing = False
-            self.call_from_thread(self._set_loading, False)
-            if auto_fetch:
-                self.call_from_thread(self.action_fetch_status)
+            self.call_from_thread(
+                self._end_op, self.action_fetch_status if auto_fetch else None
+            )
 
     def action_fetch_status(self) -> None:
-        if self.forest is None:
+        if self.forest is None or not self._begin_op("fetch"):
             return
         self.query_one("#tree", Tree).loading = True
-        self._syncing = True
         self.log_msg(
             "Fetching status (git fetch on cloned repos)…  [dim](esc to cancel)[/]",
             markup=True,
@@ -825,15 +893,13 @@ class GroveApp(App):
         self._fetch_worker()
 
     def _fetch_one(self, node: UnifiedNode) -> None:
-        if self._syncing:
-            self.log_msg("A sync is already running.")
+        if not self._begin_op("fetch"):
             return
         self.query_one("#tree", Tree).loading = True
-        self._syncing = True
         self.log_msg(f"Fetching {node.path}…")
         self._fetch_worker([node])
 
-    @work(thread=True, exclusive=True)
+    @work(thread=True)
     def _fetch_worker(self, only: list[UnifiedNode] | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
@@ -891,8 +957,7 @@ class GroveApp(App):
                 self.call_from_thread(self._rebuild_tree)
                 self.call_from_thread(self.log_msg, "Status fetch done.")
         finally:
-            self._syncing = False
-            self.call_from_thread(self._set_loading, False)
+            self.call_from_thread(self._end_op)
 
     @staticmethod
     def _state_from_status(st) -> NodeState:
@@ -900,7 +965,7 @@ class GroveApp(App):
 
     def action_clone(self) -> None:
         node = self._selected()
-        if node is None or self.config is None:
+        if node is None or self.config is None or not self._idle():
             return
         # archived repos are cloned only when selected on their own
         targets = [
@@ -924,7 +989,7 @@ class GroveApp(App):
             if choice is None:
                 return
             depth = 1 if choice == "shallow" else None
-            self._bulk_worker([], targets, depth=depth)
+            self._run_bulk([], targets, depth=depth)
 
         if len(targets) == 1:
             desc = targets[0].path
@@ -943,7 +1008,7 @@ class GroveApp(App):
 
     def action_update(self) -> None:
         node = self._selected()
-        if node is None:
+        if node is None or not self._idle():
             return
         targets = self._updatable(node.iter_repos())
         dirty = [
@@ -960,7 +1025,7 @@ class GroveApp(App):
             )
             return
         if not dirty:
-            self._bulk_worker(targets, [])
+            self._run_bulk(targets, [])
             return
 
         # Some repos have uncommitted changes — ask what to do
@@ -972,9 +1037,10 @@ class GroveApp(App):
 
         def on_choice(choice: str | None) -> None:
             if choice == "stash_pull":
-                self._stash_and_update_worker(dirty, targets)
+                if self._begin_op("stash & pull"):
+                    self._stash_and_update_worker(dirty, targets)
             elif choice == "skip_dirty":
-                self._bulk_worker(targets, [])
+                self._run_bulk(targets, [])
 
         self.push_screen(ChoiceScreen("Uncommitted changes", body, choices), on_choice)
 
@@ -982,25 +1048,36 @@ class GroveApp(App):
     def _stash_and_update_worker(
         self, dirty: list[UnifiedNode], clean: list[UnifiedNode]
     ) -> None:
-        stashed: list[UnifiedNode] = []
-        for repo in dirty:
-            try:
-                git_ops.stash(repo.local_path)
-                self.call_from_thread(self.log_msg, f"  stashed {repo.name}")
-                stashed.append(repo)
-            except git_ops.GitError as e:
-                self.call_from_thread(self.log_msg, f"  stash failed {repo.name}: {e}")
-        # Refresh status so these repos pass _updatable checks
-        for repo in stashed:
-            st = git_ops.sync_status(repo.local_path)
-            repo.status = st
-            repo.state = self._state_from_status(st)
-        combined = stashed + clean
-        if combined:
-            self.call_from_thread(self._bulk_worker, combined, [])
-        else:
-            self.call_from_thread(self.log_msg, "Nothing to update after stash.")
-            self.call_from_thread(self._rebuild_tree)
+        handed_over = False
+        try:
+            stashed: list[UnifiedNode] = []
+            for repo in dirty:
+                if not self._syncing:
+                    break
+                try:
+                    git_ops.stash(repo.local_path)
+                    self.call_from_thread(self.log_msg, f"  stashed {repo.name}")
+                    stashed.append(repo)
+                except git_ops.GitError as e:
+                    self.call_from_thread(
+                        self.log_msg, f"  stash failed {repo.name}: {e}"
+                    )
+            # Refresh status so these repos pass _updatable checks
+            for repo in stashed:
+                st = git_ops.sync_status(repo.local_path)
+                repo.status = st
+                repo.state = self._state_from_status(st)
+            combined = stashed + clean
+            if combined and self._syncing:
+                # same operation continues: the bulk worker ends it
+                self.call_from_thread(self._bulk_worker, combined, [])
+                handed_over = True
+            else:
+                self.call_from_thread(self.log_msg, "Nothing to update after stash.")
+                self.call_from_thread(self._rebuild_tree)
+        finally:
+            if not handed_over:
+                self.call_from_thread(self._end_op)
 
     def _update_all_scope(self) -> UnifiedNode | None:
         """Folder U works on: the focused group, or the folder containing the
@@ -1021,7 +1098,7 @@ class GroveApp(App):
 
     def action_update_all(self) -> None:
         scope = self._update_all_scope()
-        if scope is None:
+        if scope is None or not self._idle():
             return
         # with a filter active, act only on what is shown
         repos = [r for r in scope.iter_repos() if self._node_visible(r)]
@@ -1066,7 +1143,7 @@ class GroveApp(App):
 
         def go(confirmed: bool) -> None:
             if confirmed:
-                self._bulk_worker(to_update, to_clone)
+                self._run_bulk(to_update, to_clone)
 
         self.push_screen(
             ConfirmScreen(
@@ -1079,7 +1156,7 @@ class GroveApp(App):
 
     def action_rewrite_remotes(self) -> None:
         """Rewrite origin URLs of cloned repos to match the workspace protocol."""
-        if self.forest is None or self.config is None:
+        if self.forest is None or self.config is None or not self._idle():
             return
         node = self._selected() or self.forest
         want_ssh = self.config.use_ssh
@@ -1098,7 +1175,7 @@ class GroveApp(App):
         names = "\n".join(f"  • {r.name}" for r in mismatched)
 
         def go(confirmed: bool) -> None:
-            if confirmed:
+            if confirmed and self._begin_op("rewrite remotes"):
                 self._rewrite_remotes_worker(mismatched)
 
         self.push_screen(
@@ -1112,17 +1189,22 @@ class GroveApp(App):
 
     @work(thread=True)
     def _rewrite_remotes_worker(self, repos: list[UnifiedNode]) -> None:
-        for repo in repos:
-            try:
-                git_ops.set_remote_url(repo.local_path, repo.clone_url)
-                repo.remote_mismatch = False
-                self.call_from_thread(
-                    self.log_msg, f"  {repo.name}: origin → {repo.clone_url}"
-                )
-            except git_ops.GitError as e:
-                self.call_from_thread(self.log_msg, f"  ERROR {repo.name}: {e}")
-        self.call_from_thread(self.log_msg, "Remote rewrite done.")
-        self.call_from_thread(self._rebuild_tree)
+        try:
+            for repo in repos:
+                if not self._syncing:
+                    break
+                try:
+                    git_ops.set_remote_url(repo.local_path, repo.clone_url)
+                    repo.remote_mismatch = False
+                    self.call_from_thread(
+                        self.log_msg, f"  {repo.name}: origin → {repo.clone_url}"
+                    )
+                except git_ops.GitError as e:
+                    self.call_from_thread(self.log_msg, f"  ERROR {repo.name}: {e}")
+            self.call_from_thread(self.log_msg, "Remote rewrite done.")
+            self.call_from_thread(self._rebuild_tree)
+        finally:
+            self.call_from_thread(self._end_op)
 
     @staticmethod
     def _updatable(repos: Iterable[UnifiedNode]) -> list[UnifiedNode]:
@@ -1144,52 +1226,64 @@ class GroveApp(App):
         depth: int | None = None,
     ) -> None:
         """Update then clone, sequentially, with a single tree rebuild at the end."""
-        total = len(to_update) + len(to_clone)
-        step = 0
-        use_ssh = self.config is not None and self.config.use_ssh
-        ssh_key = self.config.ssh_key if use_ssh and self.config else None
-        ssh_pass = self.config.ssh_pass if use_ssh and self.config else None
-        if use_ssh:
-            for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
+        stopped = False
+        try:
+            total = len(to_update) + len(to_clone)
+            step = 0
+            use_ssh = self.config is not None and self.config.use_ssh
+            ssh_key = self.config.ssh_key if use_ssh and self.config else None
+            ssh_pass = self.config.ssh_pass if use_ssh and self.config else None
+            if use_ssh:
+                for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
+                    self.call_from_thread(
+                        self.log_msg, f"  [yellow]{escape(warning)}[/]", True
+                    )
+            for repo in to_update:
+                if not self._syncing:
+                    stopped = True
+                    break
+                step += 1
                 self.call_from_thread(
-                    self.log_msg, f"  [yellow]{escape(warning)}[/]", True
+                    self.log_msg, f"  [{step}/{total}] pull {repo.path}…"
                 )
-        for repo in to_update:
-            step += 1
+                auth = None if use_ssh else self._auth_for(repo.provider)
+                try:
+                    git_ops.update(repo.local_path, fetch_url=repo.clone_url, auth=auth,
+                                   ssh_key=ssh_key, ssh_pass=ssh_pass)
+                    repo.op_error = None
+                    repo.status = git_ops.sync_status(repo.local_path)
+                    repo.status.fetched = True  # update() just fetched
+                    repo.state = self._state_from_status(repo.status)
+                except Exception as e:  # noqa: BLE001
+                    repo.state = NodeState.ERROR
+                    repo.op_error = f"pull: {e}"
+                    self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
+            for repo in to_clone:
+                if not self._syncing:
+                    stopped = True
+                    break
+                step += 1
+                self.call_from_thread(
+                    self.log_msg, f"  [{step}/{total}] cloning {repo.path}…"
+                )
+                auth = None if use_ssh else self._auth_for(repo.provider)
+                try:
+                    git_ops.clone(repo.clone_url, repo.local_path, auth=auth, depth=depth,
+                                  ssh_key=ssh_key, ssh_pass=ssh_pass)
+                    repo.op_error = None
+                    repo.status = git_ops.sync_status(repo.local_path)
+                    repo.status.fetched = True  # fresh clone
+                    repo.state = self._state_from_status(repo.status)
+                except Exception as e:  # noqa: BLE001
+                    repo.state = NodeState.ERROR
+                    repo.op_error = f"clone: {e}"
+                    self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
+        finally:
+            self.call_from_thread(self._rebuild_tree)
             self.call_from_thread(
-                self.log_msg, f"  [{step}/{total}] pull {repo.path}…"
+                self.log_msg, "Stopped." if stopped else "Done."
             )
-            auth = None if use_ssh else self._auth_for(repo.provider)
-            try:
-                git_ops.update(repo.local_path, fetch_url=repo.clone_url, auth=auth,
-                               ssh_key=ssh_key, ssh_pass=ssh_pass)
-                repo.op_error = None
-                repo.status = git_ops.sync_status(repo.local_path)
-                repo.status.fetched = True  # update() just fetched
-                repo.state = self._state_from_status(repo.status)
-            except Exception as e:  # noqa: BLE001
-                repo.state = NodeState.ERROR
-                repo.op_error = f"pull: {e}"
-                self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
-        for repo in to_clone:
-            step += 1
-            self.call_from_thread(
-                self.log_msg, f"  [{step}/{total}] cloning {repo.path}…"
-            )
-            auth = None if use_ssh else self._auth_for(repo.provider)
-            try:
-                git_ops.clone(repo.clone_url, repo.local_path, auth=auth, depth=depth,
-                              ssh_key=ssh_key, ssh_pass=ssh_pass)
-                repo.op_error = None
-                repo.status = git_ops.sync_status(repo.local_path)
-                repo.status.fetched = True  # fresh clone
-                repo.state = self._state_from_status(repo.status)
-            except Exception as e:  # noqa: BLE001
-                repo.state = NodeState.ERROR
-                repo.op_error = f"clone: {e}"
-                self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
-        self.call_from_thread(self._rebuild_tree)
-        self.call_from_thread(self.log_msg, "Done.")
+            self.call_from_thread(self._end_op)
 
 
 def run(vault_path: Path | None = None) -> None:

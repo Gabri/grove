@@ -117,7 +117,13 @@ On first launch you set a master password, then create a workspace and add a key
 | `/` | filter the tree by name/path (empty = clear) |
 | `o` | open the selected repo/group in the browser |
 | `P` | change the vault master password |
+| `esc` | cancel discovery/fetch, or stop a running update/clone after the repo in progress |
 | `q` | quit |
+
+One git operation runs at a time (discovery, fetch, update/clone, stash &
+pull, remote rewrite, branch switch): starting another while one runs is
+refused with a log note, except `r`, which is queued and starts when the
+current one ends.
 
 The status bar shows the **active workspace** and its **provider keys** (by
 label), so you always know which credentials are in use.
