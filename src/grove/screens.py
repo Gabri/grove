@@ -659,6 +659,38 @@ class BranchSelectScreen(ModalScreen[str | None]):
         self.dismiss(getattr(event.item, "branch_name", None))
 
 
+class RepoInfoScreen(ModalScreen[str | None]):
+    """Details + diagnosis for one repo. Dismisses with "fetch" or None."""
+
+    BINDINGS = [
+        ("escape", "close", "Close"),
+        ("q", "close", "Close"),
+        ("enter", "close", "Close"),
+        ("f", "refetch", "Fetch again"),
+    ]
+
+    def __init__(self, title: str, body, can_fetch: bool):
+        super().__init__()
+        self._title = title
+        self._body = body  # rich Text
+        self._can_fetch = can_fetch
+
+    def compose(self) -> ComposeResult:
+        hint = "f=fetch this repo again  " if self._can_fetch else ""
+        with Vertical(id="info-box"):
+            yield Label(self._title, id="form-title")
+            with VerticalScroll(id="info-scroll"):
+                yield Static(self._body, id="info-body")
+            yield Static(f"[dim]{hint}esc/enter=close[/]", id="info-hint")
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def action_refetch(self) -> None:
+        if self._can_fetch:
+            self.dismiss("fetch")
+
+
 class WorkspaceManagerScreen(ModalScreen[str | None]):
     """List/switch/create/delete workspaces and manage their keys.
 

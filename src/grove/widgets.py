@@ -29,22 +29,54 @@ STATE_GLYPH: dict[NodeState, str] = {
 }
 
 LEGEND = (
-    "[green]✓ synced[/]  [yellow]↻ out-of-sync[/]  "
-    "[cyan]↓ to clone[/]  [red]⚠ local-only[/]  [bold red]✗ error[/]"
+    "[green]✓ synced[/]  [dim green]✓ not checked vs remote[/]  "
+    "[yellow]↻ out-of-sync[/]  [cyan]↓ to clone[/]  [red]⚠ local-only[/]  "
+    "[bold red]✗ error[/]  [cyan]1.2.0[/] last tag  "
+    "[dim]enter details[/]"
 )
+
+_REASON_MAX = 60
+
+
+def error_reason(node: UnifiedNode) -> str | None:
+    """One-line cause of an ERROR state, for the tree label."""
+    st = node.status
+    if node.op_error:
+        raw = node.op_error
+    elif st and st.fetch_error:
+        raw = "fetch: " + st.fetch_error
+    elif st and st.error:
+        raw = st.error
+    else:
+        return None
+    line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    line = line.removeprefix("fatal: ").removeprefix("error: ")
+    if len(line) > _REASON_MAX:
+        line = line[: _REASON_MAX - 1] + "…"
+    return line
 
 
 def repo_label(node: UnifiedNode) -> Text:
+    st = node.status
     style = STATE_STYLE.get(node.state, "")
+    if node.state is NodeState.SYNCED and st is not None and not st.fetched:
+        # only compared with the remote-tracking refs on disk: may be stale
+        style = "dim green"
     glyph = STATE_GLYPH.get(node.state, "")
     label = Text()
     label.append(f"{glyph} ", style=style)
     label.append(node.name, style=style)
 
-    st = node.status
     if st and st.branch:
         branch_style = "dim" if st.branch in DEFAULT_BRANCHES else "bold yellow"
         label.append(f"  [{st.branch}]", style=branch_style)
+    if st and st.empty:
+        label.append("  (empty repo)", style="dim")
+    if st and st.tag:
+        # yellow: HEAD doesn't contain the newest tag (behind, or other branch)
+        label.append(f"  {st.tag}", style="cyan" if st.tag_in_head else "yellow")
+        if st.tag_ahead:
+            label.append(f"+{st.tag_ahead}", style="dim")
 
     if node.is_new and node.state is NodeState.MISSING_LOCAL:
         label.append("  ")
@@ -75,6 +107,11 @@ def repo_label(node: UnifiedNode) -> Text:
                 if i:
                     label.append(" ", style="yellow")
                 label.append(text, style=style)
+
+    if node.state is NodeState.ERROR:
+        reason = error_reason(node)
+        if reason:
+            label.append(f"  {reason}", style="red")
     return label
 
 

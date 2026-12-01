@@ -12,7 +12,10 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical
-from textual.widgets import Header, Log, Static, Tree
+from rich.highlighter import ReprHighlighter
+from rich.markup import escape
+from rich.text import Text
+from textual.widgets import Header, RichLog, Static, Tree
 from textual.widgets.tree import TreeNode
 
 from . import git_ops
@@ -22,6 +25,7 @@ from .models import NodeKind, NodeState, UnifiedNode
 from .screens import (
     BranchSelectScreen,
     ChoiceScreen,
+    RepoInfoScreen,
     ConfirmScreen,
     CreateVaultScreen,
     TextPromptScreen,
@@ -29,7 +33,7 @@ from .screens import (
     WorkspaceManagerScreen,
 )
 from .vault import BadPassword, Vault, VaultError, create, unlock, vault_exists
-from .widgets import LEGEND, node_label
+from .widgets import LEGEND, STATE_GLYPH, STATE_STYLE, node_label
 
 # username git expects for token auth, per provider
 _TOKEN_USER = {"gitlab": "oauth2", "github": "x-access-token"}
@@ -49,6 +53,51 @@ def _git_err(msg: str, use_ssh: bool) -> str:
     return f"    ERROR: {msg}{hint}"
 
 
+def _diagnose(msg: str, use_ssh: bool) -> list[str]:
+    """Human hints for a git error message (best effort, by keyword)."""
+    m = msg.lower()
+    hints: list[str] = []
+    if use_ssh and any(k in m for k in _SSH_AUTH_MARKERS):
+        hints.append(
+            "SSH auth failed: set the SSH key path (and passphrase, if any) in "
+            "the workspace (w → e), or switch the workspace to HTTPS so the "
+            "API token is used for git too."
+        )
+    elif any(
+        k in m
+        for k in ("authentication failed", "could not read username",
+                  "http basic: access denied", "403", "401")
+    ):
+        hints.append(
+            "HTTPS auth rejected: check the key's token in the workspace "
+            "(w → e): valid, not expired, scope read_repository/read_api "
+            "(GitLab) or repo (GitHub)."
+        )
+    if any(k in m for k in ("could not resolve host", "network is unreachable",
+                            "timed out", "connection refused")):
+        hints.append("Network problem: VPN/proxy/DNS, or the host is down.")
+    if any(k in m for k in ("not found", "does not appear to be a git repository")):
+        hints.append(
+            "Repo not found: renamed, moved or deleted on the remote, or the "
+            "token can't see it. Press r to rediscover."
+        )
+    if any(k in m for k in ("unknown revision", "ambiguous argument",
+                            "no such branch", "upstream")):
+        hints.append(
+            "The branch's upstream is missing (likely deleted on the remote): "
+            "switch branch with B."
+        )
+    if any(k in m for k in ("not possible to fast-forward", "diverg",
+                            "fast-forward")):
+        hints.append(
+            "Local and remote history diverged: grove only fast-forwards. "
+            "Open a shell (s) and rebase/merge by hand."
+        )
+    if any(k in m for k in ("would be overwritten", "uncommitted", "local changes")):
+        hints.append("Local changes block the operation: commit or stash them.")
+    return hints
+
+
 
 
 class GroveApp(App):
@@ -62,9 +111,14 @@ class GroveApp(App):
 
     ConfirmScreen, ChoiceScreen, CreateVaultScreen, UnlockScreen,
     WorkspaceManagerScreen, WorkspaceFormScreen, CredentialFormScreen,
-    BranchSelectScreen {
+    BranchSelectScreen, RepoInfoScreen {
         align: center middle;
     }
+    #info-box {
+        width: 100; max-width: 95%; height: auto; max-height: 85%; padding: 1 2;
+        border: thick $primary; background: $panel;
+    }
+    #info-scroll { height: auto; max-height: 40; margin: 1 0; }
     #confirm-box {
         width: 64; height: auto; padding: 1 2;
         border: thick $primary; background: $panel;
@@ -146,20 +200,25 @@ class GroveApp(App):
             tree: Tree[UnifiedNode] = Tree("grove", id="tree")
             tree.show_root = False
             yield tree
-            yield Log(id="log", highlight=True)
+            yield RichLog(id="log", wrap=True, markup=False)
         yield Static(LEGEND, id="legend")
         yield Static(self._keys_hint(), id="keys-bar", markup=True)
 
     def on_mount(self) -> None:
         self.title = "grove"
-        self.query_one("#log", Log).can_focus = False
+        self.query_one("#log", RichLog).can_focus = False
         self._begin_unlock()
 
     # ---- logging / status ---------------------------------------------
-    def log_msg(self, msg: str) -> None:
-        log = self.query_one("#log", Log)
+    _highlighter = ReprHighlighter()
+
+    def log_msg(self, msg: str, markup: bool = False) -> None:
+        """Append to the log. markup=True parses Rich markup: callers must
+        escape() any interpolated dynamic text (paths, git errors)."""
+        log = self.query_one("#log", RichLog)
         for line in git_ops.scrub_secrets(str(msg)).split("\n"):
-            log.write_line(line)
+            text = Text.from_markup(line) if markup else Text(line)
+            log.write(self._highlighter(text))
 
     def _set_loading(self, value: bool) -> None:
         self.query_one("#tree", Tree).loading = value
@@ -529,6 +588,136 @@ class GroveApp(App):
             return "no repos"
         return ", ".join(f"{n} {names[s]}" for s, n in counts.items())
 
+    # ---- repo info (enter) ---------------------------------------------
+    def on_tree_node_selected(self, event: Tree.NodeSelected) -> None:
+        node = event.node.data
+        if node is None or node.kind is not NodeKind.REPO:
+            return  # groups: enter just toggles expand
+        use_ssh = self.config is not None and self.config.use_ssh
+        can_fetch = (
+            node.local_path is not None
+            and git_ops.is_git_repo(node.local_path)
+            and node.clone_url is not None
+        )
+
+        def done(action: str | None) -> None:
+            if action == "fetch":
+                self._fetch_one(node)
+
+        self.push_screen(
+            RepoInfoScreen(node.name, self._repo_info(node, use_ssh), can_fetch),
+            done,
+        )
+
+    @staticmethod
+    def _repo_info(node: UnifiedNode, use_ssh: bool) -> Text:
+        t = Text()
+
+        def row(key: str, value: str | None, style: str = "") -> None:
+            if value:
+                t.append(f"{key:<13}", style="bold")
+                t.append(f"{value}\n", style=style)
+
+        st = node.status
+        state_style = STATE_STYLE.get(node.state, "")
+        state = f"{STATE_GLYPH.get(node.state, '')} {node.state.value}"
+        if st is not None and not st.fetched and st.fetch_error is None:
+            state += "  (not checked against remote yet — press f)"
+        row("state", state, state_style)
+        row("remote path", node.path if node.provider else None)
+        row("web", node.web_url)
+        row("clone url", node.clone_url)
+        row("local path", str(node.local_path) if node.local_path else None)
+
+        hints: list[str] = []
+        cloned = node.local_path is not None and git_ops.is_git_repo(
+            node.local_path
+        )
+        if cloned and node.local_path is not None:
+            d = git_ops.repo_details(node.local_path)
+            row("origin", d["origin"])
+            if node.remote_mismatch:
+                hints.append(
+                    "Origin protocol differs from the workspace: R rewrites it."
+                )
+            if st is not None:
+                branch = st.branch or ("(detached HEAD)" if st.detached else None)
+                row("branch", branch)
+            row("upstream", d["upstream"])
+            if st is not None and not st.empty:
+                sync = f"behind {st.behind}, ahead {st.ahead}"
+                if not st.fetched:
+                    sync += "  (vs local refs, may be stale)"
+                row("sync", sync)
+            if st is not None and st.tag:
+                tag = st.tag
+                if st.tag_ahead:
+                    tag += f"  (+{st.tag_ahead} commits after it on HEAD)"
+                if not st.tag_in_head:
+                    tag += "  (NOT in HEAD)"
+                row("latest tag", tag)
+            row("last commit", d["last_commit"])
+            row("last fetch", d["last_fetch"] or "never")
+            if d["changes"]:
+                lines = d["changes"].splitlines()
+                more = f"\n  … {len(lines) - 10} more" if len(lines) > 10 else ""
+                t.append("changes\n", style="bold")
+                t.append(
+                    "\n".join(f"  {ln}" for ln in lines[:10]) + more + "\n",
+                    style="yellow",
+                )
+            if d["stashes"]:
+                row("stashes", str(len(d["stashes"].splitlines())))
+        elif node.state is NodeState.MISSING_LOCAL:
+            hints.append("Not cloned yet: c clones it here.")
+
+        errors: list[tuple[str, str]] = []
+        if node.op_error:
+            errors.append(("last operation failed", node.op_error))
+        if st is not None and st.fetch_error:
+            errors.append(("git fetch failed", st.fetch_error))
+        if st is not None and st.error:
+            errors.append(("status check failed", st.error))
+        for title, msg in errors:
+            t.append(f"\n{title}\n", style="bold red")
+            t.append(git_ops.scrub_secrets(msg) + "\n", style="red")
+            hints.extend(_diagnose(msg, use_ssh))
+
+        if node.state is NodeState.LOCAL_ONLY:
+            hints.append(
+                "This clone's origin matches no repo discovered for this "
+                "workspace: deleted/moved on the remote, or it belongs to "
+                "another workspace."
+            )
+        if st is not None and not errors:
+            if st.empty and not st.behind:
+                hints.append("The repository has no commits yet.")
+            elif st.empty:
+                hints.append(
+                    "Cloned while the remote was still empty; it has commits "
+                    "now: u pulls them."
+                )
+            if st.behind and not st.dirty:
+                hints.append("Behind the remote: u fast-forwards it.")
+            if st.behind and st.dirty:
+                hints.append("Behind with local changes: u offers stash & pull.")
+            if st.ahead:
+                hints.append("Local commits not pushed: push them from a shell (s).")
+            if not st.has_upstream:
+                hints.append("No upstream branch: u sets origin/<branch> if it exists.")
+            if st.detached:
+                hints.append("Detached HEAD: pick a branch with B.")
+            if st.tag and not st.tag_in_head:
+                hints.append(
+                    f"HEAD does not contain the newest tag {st.tag}: you are "
+                    "behind it, or it was tagged on another branch."
+                )
+        if hints:
+            t.append("\nwhat to do\n", style="bold")
+            for h in dict.fromkeys(hints):  # de-dup, keep order
+                t.append(f"  • {h}\n")
+        return t
+
     # ---- actions -------------------------------------------------------
     def action_refresh(self) -> None:
         if self.config is None:
@@ -536,7 +725,7 @@ class GroveApp(App):
             return
         self.query_one("#tree", Tree).loading = True
         self._syncing = True
-        self.log_msg("Discovering remote tree…  [dim](esc to cancel)[/]")
+        self.log_msg("Discovering remote tree…  [dim](esc to cancel)[/]", markup=True)
         self._discover_worker()
 
     def action_cancel_sync(self) -> None:
@@ -562,6 +751,7 @@ class GroveApp(App):
     @work(thread=True, exclusive=True)
     def _discover_worker(self) -> None:
         assert self.config is not None and self.vault is not None
+        auto_fetch = False
         try:
             # discovery always goes through the provider REST API — an SSH key
             # authenticates git, never the API
@@ -606,26 +796,43 @@ class GroveApp(App):
             self.call_from_thread(self._rebuild_tree)
             repos = list(forest.iter_repos())
             new = sum(1 for r in repos if r.is_new)
+            # Status so far compares against remote-tracking refs on disk,
+            # which can be days old: verify against the remote right away.
+            auto_fetch = any(r.status is not None for r in repos)
             self.call_from_thread(
                 self.log_msg,
                 f"Found {len(repos)} repos"
                 + (f" ({new} NEW)" if new else "")
-                + ". Press 'f' for sync status.",
+                + (". Checking against remote…" if auto_fetch else "."),
             )
         finally:
             self._syncing = False
             self.call_from_thread(self._set_loading, False)
+            if auto_fetch:
+                self.call_from_thread(self.action_fetch_status)
 
     def action_fetch_status(self) -> None:
         if self.forest is None:
             return
         self.query_one("#tree", Tree).loading = True
         self._syncing = True
-        self.log_msg("Fetching status (git fetch on cloned repos)…  [dim](esc to cancel)[/]")
+        self.log_msg(
+            "Fetching status (git fetch on cloned repos)…  [dim](esc to cancel)[/]",
+            markup=True,
+        )
         self._fetch_worker()
 
+    def _fetch_one(self, node: UnifiedNode) -> None:
+        if self._syncing:
+            self.log_msg("A sync is already running.")
+            return
+        self.query_one("#tree", Tree).loading = True
+        self._syncing = True
+        self.log_msg(f"Fetching {node.path}…")
+        self._fetch_worker([node])
+
     @work(thread=True, exclusive=True)
-    def _fetch_worker(self) -> None:
+    def _fetch_worker(self, only: list[UnifiedNode] | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
         assert self.forest is not None
@@ -635,8 +842,10 @@ class GroveApp(App):
         try:
             if use_ssh:
                 for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
-                    self.call_from_thread(self.log_msg, f"  [yellow]{warning}[/]")
-            repos = [
+                    self.call_from_thread(
+                        self.log_msg, f"  [yellow]{escape(warning)}[/]", True
+                    )
+            repos = only if only is not None else [
                 r
                 for r in self.forest.iter_repos()
                 if r.local_path and git_ops.is_git_repo(r.local_path)
@@ -656,15 +865,18 @@ class GroveApp(App):
                     ssh_pass=ssh_pass,
                 )
                 repo.status = st
-                repo.state = self._state_from_status(st)
+                repo.state = st.node_state()
                 origin = git_ops.get_origin_url(repo.local_path)
                 repo.remote_mismatch = bool(origin) and (
                     git_ops.url_is_ssh(origin) != use_ssh
                 )
                 done += 1
-                if st.error:
+                err = st.fetch_error or st.error
+                if err:
                     self.call_from_thread(
-                        self.log_msg, _git_err(st.error, use_ssh)
+                        self.log_msg,
+                        f"  [{done}/{len(repos)}] {repo.path}\n"
+                        + _git_err(err, use_ssh),
                     )
                 else:
                     self.call_from_thread(
@@ -682,9 +894,7 @@ class GroveApp(App):
 
     @staticmethod
     def _state_from_status(st) -> NodeState:
-        if st.error:
-            return NodeState.ERROR
-        return NodeState.SYNCED if st.is_synced else NodeState.OUT_OF_SYNC
+        return st.node_state()
 
     def action_clone(self) -> None:
         node = self._selected()
@@ -894,7 +1104,9 @@ class GroveApp(App):
         ssh_pass = self.config.ssh_pass if use_ssh and self.config else None
         if use_ssh:
             for warning in git_ops.ssh_preflight(ssh_key, ssh_pass):
-                self.call_from_thread(self.log_msg, f"  [yellow]{warning}[/]")
+                self.call_from_thread(
+                    self.log_msg, f"  [yellow]{escape(warning)}[/]", True
+                )
         for repo in to_update:
             step += 1
             self.call_from_thread(
@@ -904,10 +1116,13 @@ class GroveApp(App):
             try:
                 git_ops.update(repo.local_path, fetch_url=repo.clone_url, auth=auth,
                                ssh_key=ssh_key, ssh_pass=ssh_pass)
+                repo.op_error = None
                 repo.status = git_ops.sync_status(repo.local_path)
+                repo.status.fetched = True  # update() just fetched
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
                 repo.state = NodeState.ERROR
+                repo.op_error = f"pull: {e}"
                 self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
         for repo in to_clone:
             step += 1
@@ -918,10 +1133,13 @@ class GroveApp(App):
             try:
                 git_ops.clone(repo.clone_url, repo.local_path, auth=auth, depth=depth,
                               ssh_key=ssh_key, ssh_pass=ssh_pass)
+                repo.op_error = None
                 repo.status = git_ops.sync_status(repo.local_path)
+                repo.status.fetched = True  # fresh clone
                 repo.state = self._state_from_status(repo.status)
             except Exception as e:  # noqa: BLE001
                 repo.state = NodeState.ERROR
+                repo.op_error = f"clone: {e}"
                 self.call_from_thread(self.log_msg, _git_err(str(e), use_ssh))
         self.call_from_thread(self._rebuild_tree)
         self.call_from_thread(self.log_msg, "Done.")

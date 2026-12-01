@@ -224,6 +224,89 @@ async def test_unlock_activate_discover(tmp_path):
             assert app.query_one("#tree", Tree).loading is False
 
 
+def _git(args, cwd):
+    import subprocess
+
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+async def test_discover_auto_fetches_and_enter_explains_error(tmp_path):
+    """Discovery must verify against the remote (stale local refs looked
+    'synced'), and enter on a red repo must say why it failed."""
+    from grove import git_ops
+    from grove.screens import RepoInfoScreen
+
+    vpath = tmp_path / "vault.enc"
+    _seed_vault(vpath)
+    repos = tmp_path / "repos"
+    good_origin = tmp_path / "good.git"
+    good_origin.mkdir()
+    _git(["init", "--bare", "-b", "main"], good_origin)
+    seed = tmp_path / "seed"
+    git_ops.clone(str(good_origin), seed)
+    _git(["-c", "user.email=t@t", "-c", "user.name=t", "commit",
+          "--allow-empty", "-m", "init"], seed)
+    _git(["push", "origin", "main"], seed)
+    git_ops.clone(str(good_origin), repos / "clientx" / "good")
+    # remote moves on after our clone: local refs are now stale
+    _git(["-c", "user.email=t@t", "-c", "user.name=t", "commit",
+          "--allow-empty", "-m", "two"], seed)
+    _git(["push", "origin", "main"], seed)
+    # a repo whose remote vanished -> fetch fails
+    gone_origin = tmp_path / "gone.git"
+    _git(["clone", "--bare", str(good_origin), str(gone_origin)], tmp_path)
+    git_ops.clone(str(gone_origin), repos / "clientx" / "gone")
+    import shutil
+
+    shutil.rmtree(gone_origin)
+    # matched to the remote tree by origin URL, so keep the original URL
+    def fake(_config):
+        root = RemoteNode(NodeKind.GROUP, "clientx", "clientx", "gitlab")
+        for name, origin in (("good", good_origin), ("gone", gone_origin)):
+            root.children.append(
+                RemoteNode(NodeKind.REPO, name, f"clientx/{name}", "gitlab",
+                           clone_url=str(origin))
+            )
+        return [root]
+
+    with patch("grove.app.discover_remote", fake):
+        app = GroveApp(vpath)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            app.screen.query_one("#pw", Input).value = "secret-pw"
+            await pilot.press("enter")
+            for _ in range(20):  # discovery, then the automatic fetch
+                await app.workers.wait_for_complete()
+                await pilot.pause()
+                if all(r.status and (r.status.fetched or r.status.fetch_error)
+                       for r in app.forest.iter_repos()):
+                    break
+
+            by_name = {r.name: r for r in app.forest.iter_repos()}
+            assert by_name["good"].status.fetched
+            assert by_name["good"].status.behind == 1
+            assert by_name["good"].state.value == "out_of_sync"
+            assert by_name["gone"].state.value == "error"
+            assert by_name["gone"].status.fetch_error
+
+            tree = app.query_one("#tree", Tree)
+            tree.focus()
+            for line in range(tree.last_line + 1):
+                tree.cursor_line = line
+                node = tree.cursor_node
+                if node and node.data and node.data.name == "gone":
+                    break
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, RepoInfoScreen)
+            body = str(app.screen._body)
+            assert "git fetch failed" in body
+            assert "what to do" in body
+            await pilot.press("escape")
+            await pilot.pause()
+            assert not isinstance(app.screen, RepoInfoScreen)
+
+
 async def test_set_clone_base(tmp_path):
     vpath = tmp_path / "vault.enc"
     _seed_vault(vpath)

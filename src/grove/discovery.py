@@ -98,12 +98,7 @@ def build_unified(
         def _inspect(u: UnifiedNode) -> None:
             status = git_ops.sync_status(u.local_path, do_fetch=do_fetch)
             u.status = status
-            if status.error:
-                u.state = NodeState.ERROR
-            elif status.is_synced:
-                u.state = NodeState.SYNCED
-            else:
-                u.state = NodeState.OUT_OF_SYNC
+            u.state = status.node_state()
             # Flag when local origin protocol doesn't match workspace setting
             origin = git_ops.get_origin_url(u.local_path)
             u.remote_mismatch = bool(origin) and (git_ops.url_is_ssh(origin) != use_ssh)

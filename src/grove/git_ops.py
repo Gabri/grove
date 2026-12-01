@@ -174,6 +174,14 @@ def normalize_remote_url(url: str | None) -> str | None:
     return u.lower()
 
 
+def _try(args: list[str], cwd: Path) -> str | None:
+    """Like _run, but None instead of raising."""
+    try:
+        return _run(args, cwd=cwd)
+    except GitError:
+        return None
+
+
 def _run(
     args: list[str],
     cwd: Path | None = None,
@@ -272,7 +280,15 @@ def fetch(
     env = _ssh_env(ssh_key, ssh_pass) if ssh_key else _auth_env(auth)
     if url:
         _run(
-            ["fetch", url, "+refs/heads/*:refs/remotes/origin/*"],
+            # Tags are listed explicitly: a fetch by URL + refspec does not
+            # auto-follow them, so local tags would never update. Forced (+)
+            # so a tag moved on the remote doesn't fail the whole fetch.
+            [
+                "fetch",
+                url,
+                "+refs/heads/*:refs/remotes/origin/*",
+                "+refs/tags/*:refs/tags/*",
+            ],
             cwd=repo_dir,
             timeout=timeout,
             env=env,
@@ -344,6 +360,32 @@ def update(
     return _run(["merge", "--ff-only", "FETCH_HEAD"], cwd=repo_dir, timeout=timeout)
 
 
+def repo_details(repo_dir: Path) -> dict[str, str | None]:
+    """Extra local facts for the repo info popup (all best-effort, no network)."""
+    info: dict[str, str | None] = {
+        "origin": get_origin_url(repo_dir),
+        "upstream": _try(
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], repo_dir
+        ),
+        "last_commit": _try(
+            ["log", "-1", "--format=%h %s  (%an, %cr)"], repo_dir
+        ),
+        "changes": _try(["status", "--short"], repo_dir),
+        "stashes": _try(["stash", "list"], repo_dir),
+        "last_fetch": None,
+    }
+    fetch_head = _try(["rev-parse", "--git-path", "FETCH_HEAD"], repo_dir)
+    if fetch_head:
+        p = Path(fetch_head)
+        p = p if p.is_absolute() else repo_dir / p
+        if p.exists():
+            import datetime as _dt
+
+            ts = _dt.datetime.fromtimestamp(p.stat().st_mtime)
+            info["last_fetch"] = ts.strftime("%Y-%m-%d %H:%M")
+    return info
+
+
 def stash(repo_dir: Path) -> str:
     """Stash uncommitted changes (git stash)."""
     return _run(["stash"], cwd=repo_dir)
@@ -369,7 +411,13 @@ def sync_status(
     ssh_key: str | None = None,
     ssh_pass: str | None = None,
 ) -> SyncStatus:
-    """Inspect a local repo: branch, ahead/behind vs upstream, dirty tree."""
+    """Inspect a local repo: branch, ahead/behind vs upstream, dirty tree.
+
+    Without do_fetch, ahead/behind are relative to the remote-tracking refs
+    already on disk (possibly stale): `status.fetched` stays False. A failed
+    fetch is recorded in `status.fetch_error` (never silently ignored, or a
+    repo behind the remote would look synced).
+    """
     status = SyncStatus()
     try:
         if do_fetch:
@@ -377,8 +425,18 @@ def sync_status(
                 fetch(repo_dir, url=fetch_url, auth=auth, ssh_key=ssh_key,
                       ssh_pass=ssh_pass)
                 status.fetched = True
-            except GitError:
-                pass  # offline / no remote: still report local state
+            except GitError as e:
+                status.fetch_error = str(e) or "git fetch failed"
+            except subprocess.TimeoutExpired:
+                status.fetch_error = "git fetch timed out"
+
+        if _try(["rev-parse", "-q", "--verify", "HEAD"], repo_dir) is None:
+            # no commits yet (freshly created remote, cloned while empty)
+            status.empty = True
+            status.branch = _try(["symbolic-ref", "--short", "HEAD"], repo_dir)
+            behind = _try(["rev-list", "--count", "@{u}"], repo_dir)
+            status.behind = int(behind) if behind else 0
+            return status
 
         # current branch (or detached)
         head = _run(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir)
@@ -391,6 +449,8 @@ def sync_status(
         # dirty working tree?
         porcelain = _run(["status", "--porcelain"], cwd=repo_dir)
         status.dirty = bool(porcelain.strip())
+
+        _fill_latest_tag(repo_dir, status)
 
         # upstream comparison (after a URL-fetch, adopt origin/<branch> if needed)
         if not status.detached:
@@ -417,3 +477,27 @@ def sync_status(
     except (subprocess.TimeoutExpired, ValueError) as e:
         status.error = str(e)
     return status
+
+
+def _fill_latest_tag(repo_dir: Path, status: SyncStatus) -> None:
+    """Highest version tag (git's version sort: 1.0.10 > 1.0.9) + its
+    relation to HEAD: commits after it, and whether HEAD contains it."""
+    tag = _try(
+        [
+            "for-each-ref",
+            "--count=1",
+            "--sort=-v:refname",
+            "--format=%(refname:short)",
+            "refs/tags",
+        ],
+        repo_dir,
+    )
+    if not tag:
+        return
+    status.tag = tag
+    ref = f"refs/tags/{tag}"
+    ahead = _try(["rev-list", "--count", f"{ref}..HEAD"], repo_dir)
+    status.tag_ahead = int(ahead) if ahead else 0
+    status.tag_in_head = (
+        _try(["merge-base", "--is-ancestor", ref, "HEAD"], repo_dir) is not None
+    )

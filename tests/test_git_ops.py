@@ -98,6 +98,68 @@ def test_behind_then_update(repo_pair):
     assert st2.is_synced
 
 
+def test_fetch_failure_is_reported_not_synced(repo_pair):
+    """A failing fetch must not leave the repo looking synced on stale refs."""
+    _, _, clone = repo_pair
+    st = git_ops.sync_status(
+        clone, do_fetch=True, fetch_url="/nonexistent/grove-nope.git"
+    )
+    assert st.fetch_error
+    assert not st.fetched
+    assert not st.is_synced
+
+
+def test_unfetched_status_is_not_verified(repo_pair):
+    """Without a fetch, ahead/behind come from stale local refs: flag it."""
+    _, work, clone = repo_pair
+    (work / "e.txt").write_text("5\n")
+    _git(["add", "."], work)
+    _git(["commit", "-m", "fifth"], work)
+    _git(["push"], work)
+    st = git_ops.sync_status(clone)
+    assert st.behind == 0 and not st.fetched  # stale view
+    st = git_ops.sync_status(clone, do_fetch=True)
+    assert st.fetched and st.behind == 1
+
+
+def test_empty_repo_is_not_an_error(tmp_path):
+    origin = tmp_path / "empty.git"
+    origin.mkdir()
+    _git(["init", "--bare", "-b", "main"], origin)
+    clone = tmp_path / "c"
+    git_ops.clone(str(origin), clone)
+    st = git_ops.sync_status(clone, do_fetch=True, fetch_url=str(origin))
+    assert st.error is None and st.fetch_error is None
+    assert st.empty
+    assert st.branch == "main"
+    assert st.is_synced
+
+
+def test_latest_tag_fetched_and_reported(repo_pair):
+    origin, work, clone = repo_pair
+    _git(["tag", "1.0.9"], work)
+    (work / "t.txt").write_text("t\n")
+    _git(["add", "."], work)
+    _git(["commit", "-m", "after tag"], work)
+    _git(["tag", "-a", "1.0.10", "-m", "rel"], work)
+    _git(["push", "--tags"], work)
+    _git(["push"], work)
+    # URL fetch must bring tags too (refspec-only fetches skip them)
+    st = git_ops.sync_status(clone, do_fetch=True, fetch_url=str(origin))
+    assert st.tag == "1.0.10"  # version sort, not lexicographic
+    assert not st.tag_in_head  # clone is behind: newest tag not checked out
+    git_ops.update(clone, fetch_url=str(origin))
+    st = git_ops.sync_status(clone)
+    assert st.tag == "1.0.10" and st.tag_in_head and st.tag_ahead == 0
+    _git(["config", "user.email", "t@t"], clone)
+    _git(["config", "user.name", "t"], clone)
+    (clone / "u.txt").write_text("u\n")
+    _git(["add", "."], clone)
+    _git(["commit", "-m", "unreleased"], clone)
+    st = git_ops.sync_status(clone)
+    assert st.tag_ahead == 1
+
+
 def _git_out(args, cwd) -> str:
     out = subprocess.run(
         ["git", *args], cwd=cwd, check=True, capture_output=True, text=True

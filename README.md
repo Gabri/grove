@@ -32,13 +32,21 @@ Keys live in an **encrypted vault** (master password) and are organised into
 - **Auto-discovery** — walks GitLab groups/subgroups, a GitHub org/user, and
   Bitbucket workspaces/projects through their APIs.
 - **Mirrored layout** — clones into `clone_base/<group>/.../<repo>`.
-- **Sync at a glance** — coloured tree:
-  - `✓` green — synced
+- **Sync at a glance** — coloured tree. Right after discovery grove runs a
+  `git fetch` on every cloned repo, so the state is checked against the
+  remote, not against possibly stale local refs:
+  - `✓` green — synced (dim green: only compared with local refs, remote not
+    checked yet — e.g. fetch cancelled)
   - `↻` yellow — out of sync (behind `↓`, ahead `↑`, dirty `✎`)
   - `↓` cyan — on remote, not cloned yet
   - `⚠` red — local only (no longer on remote)
-  - `✗` red — error
+  - `✗` red — error, with the short reason next to the name (`enter` for details)
   - `[↔https]` / `[↔ssh]` magenta — local origin protocol differs from workspace setting
+  - after the branch, the **latest tag** (highest version, e.g. `2.1.4`):
+    `+N` = N commits on HEAD after it (unreleased work); yellow = HEAD does
+    not contain it (you're behind, or it was tagged on another branch). Tags
+    are fetched from the remote and a tag moved there overwrites the local one.
+  - `(empty repo)` — no commits yet
 - **New-over-time** — a `NEW` badge marks repos absent on your previous run.
 - **Easy update** — `git pull --ff-only` on one repo or all out-of-sync ones.
   Repos with uncommitted changes (`✎`) prompt for **stash & pull** or skip.
@@ -92,10 +100,11 @@ On first launch you set a master password, then create a workspace and add a key
 
 | key | action |
 |-----|--------|
+| `enter` | on a repo: details (origin, upstream, ahead/behind, tag, last commit/fetch, local changes), full error text and what to do; `f` inside re-fetches that repo |
 | `w` | workspace manager — create/switch/edit/copy/delete workspaces and their keys |
 | `b` | quick-set the local clone base dir of the active workspace |
 | `r` | refresh remote discovery + rescan local |
-| `f` | fetch sync status (`git fetch`, parallel) for cloned repos |
+| `f` | fetch sync status again (`git fetch`, parallel) for cloned repos — also runs automatically after `r` |
 | `c` | clone selected repo / subtree — full or shallow (`--depth 1`) |
 | `u` | update (ff-only) selected repo / subtree; prompts stash if dirty |
 | `U` | update + clone everything under the selected node (with confirm) |

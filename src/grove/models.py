@@ -53,19 +53,35 @@ class SyncStatus:
     dirty: bool = False
     has_upstream: bool = True
     detached: bool = False
-    fetched: bool = False  # True when computed after a network git fetch
+    # True when ahead/behind were computed right after a successful network
+    # fetch. False = compared against whatever remote-tracking refs were on
+    # disk, which can be arbitrarily stale.
+    fetched: bool = False
+    fetch_error: str | None = None  # the fetch itself failed (auth, network…)
+    empty: bool = False  # repo has no commits yet (unborn branch)
+    tag: str | None = None  # highest version tag in the repo
+    tag_ahead: int = 0  # commits on HEAD after `tag` (unreleased work)
+    tag_in_head: bool = True  # False: HEAD does not contain `tag`
     error: str | None = None
 
     @property
     def is_synced(self) -> bool:
+        if self.error is not None or self.fetch_error is not None:
+            return False
+        if self.empty:
+            return self.behind == 0
         return (
-            self.error is None
-            and self.has_upstream
+            self.has_upstream
             and not self.detached
             and not self.dirty
             and self.ahead == 0
             and self.behind == 0
         )
+
+    def node_state(self) -> NodeState:
+        if self.error is not None or self.fetch_error is not None:
+            return NodeState.ERROR
+        return NodeState.SYNCED if self.is_synced else NodeState.OUT_OF_SYNC
 
 
 @dataclass
@@ -83,6 +99,7 @@ class UnifiedNode:
     status: SyncStatus | None = None
     is_new: bool = False  # appeared on remote since last saved state
     remote_mismatch: bool = False  # local origin protocol differs from workspace setting
+    op_error: str | None = None  # last failed clone/update/pull on this repo
     children: list[UnifiedNode] = field(default_factory=list)
 
     def iter_repos(self):
