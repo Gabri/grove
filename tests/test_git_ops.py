@@ -58,6 +58,17 @@ def test_dirty(repo_pair):
     assert not st.is_synced
 
 
+def test_untracked_only_is_not_out_of_sync(repo_pair):
+    """Untracked files don't block a pull and stash ignores them: not dirty."""
+    _, _, clone = repo_pair
+    (clone / "synced").mkdir()
+    (clone / "synced" / "x.txt").write_text("x\n")
+    st = git_ops.sync_status(clone)
+    assert not st.dirty
+    assert st.untracked == 1
+    assert st.is_synced
+
+
 def test_normalize_remote_url_variants():
     n = git_ops.normalize_remote_url
     same = {

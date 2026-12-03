@@ -47,6 +47,8 @@ Keys live in an **encrypted vault** (master password) and are organised into
     not contain it (you're behind, or it was tagged on another branch). Tags
     are fetched from the remote and a tag moved there overwrites the local one.
   - `(empty repo)` — no commits yet
+  - `?N` dim — N untracked files: informational only, they don't make a
+    repo out of sync (a pull doesn't need them stashed, `git stash` ignores them)
   - `archived` — archived on the remote (GitLab/GitHub). Listed so existing
     clones aren't flagged local-only; bulk clone (`c` on a folder, `U`)
     skips them, `c` on the repo itself clones it
@@ -98,6 +100,11 @@ uv run grove
 
 On first launch you set a master password, then create a workspace and add a key
 — all inside the TUI.
+
+With more than one workspace, unlocking opens the workspace list with the
+last used one preselected: `enter` opens the highlighted one, `esc` the last
+used. Nothing is scanned until you choose. (Workspace names live inside the
+encrypted vault, so the list can only appear after the password.)
 
 ### Keys (in the TUI)
 

@@ -51,7 +51,8 @@ class SyncStatus:
     branch: str | None = None
     ahead: int = 0
     behind: int = 0
-    dirty: bool = False
+    dirty: bool = False  # tracked files modified/staged (blocks a pull)
+    untracked: int = 0  # untracked files: informational, never "out of sync"
     has_upstream: bool = True
     detached: bool = False
     # True when ahead/behind were computed right after a successful network

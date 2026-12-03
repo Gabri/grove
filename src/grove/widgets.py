@@ -31,7 +31,8 @@ STATE_GLYPH: dict[NodeState, str] = {
 LEGEND = (
     "[green]✓ synced[/]  [dim green]✓ not checked vs remote[/]  "
     "[yellow]↻ out-of-sync[/]  [cyan]↓ to clone[/]  [red]⚠ local-only[/]  "
-    "[bold red]✗ error[/]  [cyan]1.2.0[/] last tag  "
+    "[bold red]✗ error[/]  [yellow]✎[/] modified  [dim]?N[/] untracked  "
+    "[cyan]1.2.0[/] last tag  "
     "[dim]enter details[/]"
 )
 
@@ -74,6 +75,8 @@ def repo_label(node: UnifiedNode) -> Text:
         label.append(f"  [{st.branch}]", style=branch_style)
     if st and st.empty:
         label.append("  (empty repo)", style="dim")
+    if st and st.untracked:
+        label.append(f"  ?{st.untracked}", style="dim")
     if st and st.tag:
         # yellow: HEAD doesn't contain the newest tag (behind, or other branch)
         label.append(f"  {st.tag}", style="cyan" if st.tag_in_head else "yellow")

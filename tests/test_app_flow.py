@@ -550,3 +550,38 @@ async def test_create_vault_then_manage_keys(tmp_path):
     assert "glpat-ey" not in vpath.read_text()
     reopened = vaultmod.unlock("secret-pw", vpath)
     assert reopened.data.get_workspace("clienty").providers[0].token == "glpat-ey"
+
+
+async def test_startup_picks_workspace_before_scanning(tmp_path):
+    """Several workspaces: after unlock pick one (last used preselected)."""
+    vpath = tmp_path / "vault.enc"
+    _seed_vault(vpath)
+    v = vaultmod.unlock("secret-pw", vpath)
+    other = Workspace(name="clienty", clone_base=str(tmp_path / "repos-y"))
+    other.providers.append(
+        ProviderCred("gitlab", "y", "glpat-y", roots=[{"group": "clienty"}])
+    )
+    v.data.workspaces.append(other)
+    v.save()
+    seen: list[str] = []
+
+    def disc(config):
+        seen.append(config.roots[0]["group"])
+        return _fake_discover(config)
+
+    with patch("grove.app.discover_remote", disc):
+        app = GroveApp(vpath)
+        async with app.run_test(size=(120, 50)) as pilot:
+            await pilot.pause()
+            app.screen.query_one("#pw", Input).value = "secret-pw"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert isinstance(app.screen, WorkspaceManagerScreen)
+            assert seen == []  # no scan before choosing
+            assert app.screen._selected_name() == "clientx"  # last used
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            assert app.vault.data.active().name == "clienty"
+            assert seen == ["clienty"]

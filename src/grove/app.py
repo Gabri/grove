@@ -313,6 +313,14 @@ class GroveApp(App):
         if self.vault.data.active_workspace is None:
             self.vault.data.active_workspace = self.vault.data.workspaces[0].name
             self.vault.save()
+        if len(self.vault.data.workspaces) > 1:
+            # let the user pick the workspace before the first scan starts
+            def picked(_name: str | None) -> None:
+                if self.vault and self.vault.data.active() is not None:
+                    self._activate_current()
+
+            self.push_screen(WorkspaceManagerScreen(self.vault, startup=True), picked)
+            return
         self._activate_current()
 
     def _activate_current(self) -> None:
@@ -710,6 +718,11 @@ class GroveApp(App):
                 hints.append("Behind the remote: u fast-forwards it.")
             if st.behind and st.dirty:
                 hints.append("Behind with local changes: u offers stash & pull.")
+            if st.untracked and not st.dirty:
+                hints.append(
+                    "Only untracked files (??): they don't affect sync and "
+                    "stash leaves them alone. Commit, delete or .gitignore them."
+                )
             if st.ahead:
                 hints.append("Local commits not pushed: push them from a shell (s).")
             if not st.has_upstream:

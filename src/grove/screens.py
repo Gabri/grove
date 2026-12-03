@@ -707,18 +707,24 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
         ("enter", "switch", "Switch to"),
     ]
 
-    def __init__(self, vault: Vault):
+    def __init__(self, vault: Vault, startup: bool = False):
         super().__init__()
         self.vault = vault
+        self._startup = startup  # shown right after unlock: pick what to scan
         self._result: str | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="ws-box"):
-            yield Label("Workspaces", id="form-title")
-            yield Static(
-                "[dim]enter=switch  n=new  e=edit  c=copy  d=delete  esc=close[/]",
-                id="ws-hint",
-            )
+            if self._startup:
+                yield Label("Open workspace", id="form-title")
+                hint = (
+                    "[dim]enter=open highlighted  esc=open last used ([green]●[/])"
+                    "  n=new  e=edit  c=copy  d=delete[/]"
+                )
+            else:
+                yield Label("Workspaces", id="form-title")
+                hint = "[dim]enter=switch  n=new  e=edit  c=copy  d=delete  esc=close[/]"
+            yield Static(hint, id="ws-hint")
             yield ListView(id="ws-list")
             yield Static("", id="ws-detail")
 
@@ -744,7 +750,12 @@ class WorkspaceManagerScreen(ModalScreen[str | None]):
             lv.append(item)
         if self.vault.data.workspaces:
             names = [w.name for w in self.vault.data.workspaces]
-            target = highlight if highlight in names else names[0]
+            if highlight in names:
+                target = highlight
+            elif active in names:
+                target = active  # preselect the last used workspace
+            else:
+                target = names[0]
             lv.index = names.index(target)
         else:
             self.query_one("#ws-detail", Static).update(

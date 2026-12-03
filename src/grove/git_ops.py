@@ -447,8 +447,12 @@ def sync_status(
             status.branch = head
 
         # dirty working tree?
+        # untracked files ("??") don't block a fast-forward pull and git stash
+        # leaves them alone: count them apart from real changes
         porcelain = _run(["status", "--porcelain"], cwd=repo_dir)
-        status.dirty = bool(porcelain.strip())
+        entries = [ln for ln in porcelain.splitlines() if ln.strip()]
+        status.untracked = sum(1 for ln in entries if ln.startswith("??"))
+        status.dirty = len(entries) > status.untracked
 
         _fill_latest_tag(repo_dir, status)
 
